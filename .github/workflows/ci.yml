@@ -68,5 +68,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 IFMA backend): the 5.x copy is on the patched 5.1; the 4.1.3
+      # left comes from spake2 0.4 (no release on 5.x yet). 4.1.3 compiles that backend only on a nightly compiler
+      # (`#[cfg(nightly)]` in src/backend), and every Pulsar app builds on stable. Drop when spake2 moves to 5.x.
       - name: cargo audit
-        run: cargo audit
+        run: cargo audit --ignore RUSTSEC-2026-0620
