@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use pulsar_core::service::{
 	accept, need_password, recv_auth, recv_client_auth, recv_host_auth, reject, send_auth,
-	ClientAuth, Credential, HostAuth,
+	send_bye, ClientAuth, Credential, HostAuth,
 };
 use pulsar_core::{NetworkMode, Node};
 use pulsar_relay::Relay;
@@ -123,4 +123,28 @@ async fn correct_password_auto_accepts() {
 		.await
 		.unwrap();
 	assert!(matches!(v, HostAuth::Ok), "correct password must accept");
+}
+
+/// A client that gives up while the host's prompt is open says goodbye: the host's race ends at once (over the
+/// relay the session itself never ends, so only the goodbye can close the prompt).
+#[tokio::test]
+async fn a_goodbye_ends_the_hosts_prompt() {
+	let (_a, host, client) = fresh().await;
+	let host_id = host.self_id().await.unwrap();
+	let (_allow_tx, allow_rx) = oneshot::channel();
+	// Starts true: the host's race sets it false when it refuses.
+	let accepted = Arc::new(AtomicBool::new(true));
+	spawn_host(host.clone(), allow_rx, accepted.clone()).await;
+	let mut sess = client.connect(host_id).await.unwrap();
+	send_auth(&mut sess, "").await.unwrap();
+	assert!(matches!(recv_host_auth(&mut sess).await, HostAuth::NeedPassword));
+	send_bye(&mut sess).await.unwrap();
+	// The host's race broke on Gone and refused (no Allow ever came).
+	timeout(Duration::from_secs(2), async {
+		while accepted.load(Ordering::SeqCst) {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the host's prompt ended on the goodbye");
 }

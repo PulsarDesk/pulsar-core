@@ -104,6 +104,14 @@ pub struct Config {
 	/// password is a standing secret, so it must not be brute-forceable).
 	#[serde(default)]
 	pub connect_password: String,
+	/// Issue and accept a rotating ONE-TIME password while unattended access is off
+	/// (Settings → Security; default on). Off is only allowed while a [`Self::connect_password`]
+	/// is set — another way in must exist — see [`Self::enforce_otp_rule`]. Off = no one-time
+	/// password is generated, shown or accepted; clients use the connect password, the
+	/// Allow/Deny prompt or a pairing. Unused while unattended access is on (no password at
+	/// all then). `#[serde(default = "default_true")]` so older configs keep the OTP.
+	#[serde(default = "default_true")]
+	pub one_time_password: bool,
 	/// Optional two-factor auth for incoming connections: the base32 TOTP secret shared
 	/// with the owner's authenticator app (empty = 2FA off). When set, a connection let in
 	/// by a password or by unattended access must also send the current 6-digit code
@@ -185,6 +193,22 @@ pub struct Config {
 	pub share_cursor_label: bool,
 }
 
+/// What a host's live one-time-password store must do after a settings change: `Some(true)`
+/// = mint a fresh code, `Some(false)` = clear it, `None` = keep it. `active` =
+/// [`Config::otp_active`], `online` = the host is up (before that, going online mints it),
+/// `current_empty` = no code is live now. A save that changes nothing else never rotates a
+/// live code.
+pub fn otp_store_action(active: bool, online: bool, current_empty: bool) -> Option<bool> {
+	match (active, current_empty) {
+		// Not in use (unattended, or switched off): drop the live code, none is accepted.
+		(false, false) => Some(false),
+		// Back in use while online: a fresh code at once, so the host screen shows one
+		// before the first client arrives.
+		(true, true) if online => Some(true),
+		_ => None,
+	}
+}
+
 fn default_avatar_mode() -> String {
 	"user".to_string()
 }
@@ -205,6 +229,7 @@ impl Default for Config {
 			language: Language::system(),
 			unattended_access: false,
 			connect_password: String::new(),
+			one_time_password: true,
 			totp_secret: String::new(),
 			coop_isolation: false,
 			transmit_audio: true,
@@ -231,7 +256,32 @@ impl Config {
 			.and_then(|s| serde_json::from_str(&s).ok())
 			.unwrap_or_default();
 		cfg.normalise_relay();
+		cfg.enforce_otp_rule();
 		cfg
+	}
+
+	/// Whether the host issues and accepts a one-time password right now: never while
+	/// unattended access is on (no password at all then), else when the switch is on.
+	pub fn otp_active(&self) -> bool {
+		!self.unattended_access && self.one_time_password
+	}
+
+	/// Whether the one-time-password switch may be turned off: only while another way in
+	/// exists (a connect password). Unattended access does not count — the switch is unused
+	/// there.
+	pub fn otp_can_disable(&self) -> bool {
+		!self.connect_password.is_empty()
+	}
+
+	/// Keep the one-time password on while there is no connect password: switching it off
+	/// is refused without one, and removing the password later turns it back on. Returns
+	/// true when it changed the config. Called on load and by the apps' config setters.
+	pub fn enforce_otp_rule(&mut self) -> bool {
+		if !self.one_time_password && !self.otp_can_disable() {
+			self.one_time_password = true;
+			return true;
+		}
+		false
 	}
 
 	/// Drop a redundant `:21116` from the stored relay address.
@@ -578,6 +628,72 @@ mod tests {
 		assert!(c.unattended_access);
 		assert!(c.transmit_audio); // default-true
 		assert!(!c.mute_host_audio); // default-false
+	}
+
+	#[test]
+	fn one_time_password_defaults_on_for_old_configs() {
+		let json = r#"{"relay":"1.2.3.4:21116","network_mode":"auto",
+			"device_name":"Eski PC","language":"en","unattended_access":false}"#;
+		let c: Config = serde_json::from_str(json).unwrap();
+		assert!(c.one_time_password);
+		assert!(c.otp_active());
+		assert!(Config::default().one_time_password);
+	}
+
+	#[test]
+	fn one_time_password_needs_a_connect_password_to_be_off() {
+		// No connect password: switching the OTP off is undone.
+		let mut c = Config { one_time_password: false, ..Config::default() };
+		assert!(!c.otp_can_disable());
+		assert!(c.enforce_otp_rule());
+		assert!(c.one_time_password);
+		// With a connect password it stays off and is not active.
+		let mut c = Config {
+			one_time_password: false,
+			connect_password: "s3cret".into(),
+			..Config::default()
+		};
+		assert!(c.otp_can_disable());
+		assert!(!c.enforce_otp_rule());
+		assert!(!c.one_time_password && !c.otp_active());
+		// The password is removed later: the OTP comes back on.
+		c.connect_password.clear();
+		assert!(c.enforce_otp_rule());
+		assert!(c.otp_active());
+	}
+
+	#[test]
+	fn otp_store_follows_the_switches() {
+		// Not in use (unattended or switched off): a live code is cleared, online or not.
+		assert_eq!(otp_store_action(false, true, false), Some(false));
+		assert_eq!(otp_store_action(false, false, false), Some(false));
+		assert_eq!(otp_store_action(false, true, true), None);
+		// Back on while online and no code yet: a fresh one at once.
+		assert_eq!(otp_store_action(true, true, true), Some(true));
+		// Back on while offline: going online mints it, nothing now.
+		assert_eq!(otp_store_action(true, false, true), None);
+		// On with a live code: keep it (a settings save must not rotate it).
+		assert_eq!(otp_store_action(true, true, false), None);
+	}
+
+	#[test]
+	fn unattended_access_never_has_an_active_one_time_password() {
+		let c = Config { unattended_access: true, ..Config::default() };
+		assert!(c.one_time_password && !c.otp_active());
+	}
+
+	#[test]
+	fn load_turns_a_one_time_password_off_without_password_back_on() {
+		let dir = std::env::temp_dir().join(format!("pulsar-cfg-otp-{}", std::process::id()));
+		let path = dir.join("config.json");
+		let mut cfg = Config::default();
+		cfg.one_time_password = false; // hand-edited: off without a password
+		cfg.save(&path).unwrap();
+		assert!(Config::load(&path).one_time_password);
+		cfg.connect_password = "pw".into();
+		cfg.save(&path).unwrap();
+		assert!(!Config::load(&path).one_time_password);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[test]

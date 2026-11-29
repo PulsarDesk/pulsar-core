@@ -133,6 +133,9 @@ pub enum ClientAuth {
 /// incoming password.
 pub async fn recv_client_auth(session: &mut Session) -> ClientAuth {
 	match session.recv().await.as_deref().and_then(dec) {
+		// A client that gives up says goodbye: over the relay the session never ends on its own, so without
+		// this the host's Allow / Deny prompt would stay open until its timeout.
+		Some(Msg::Bye) => ClientAuth::Gone,
 		Some(m) => match as_attempt(m) {
 			Some(a) => ClientAuth::Attempt(a),
 			None => ClientAuth::Keepalive,
