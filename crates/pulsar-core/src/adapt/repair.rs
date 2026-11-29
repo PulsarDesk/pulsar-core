@@ -743,7 +743,7 @@ impl RepairTracker {
 			if d == 0 {
 				// Duplicate / retransmit of the last seq — ignore.
 				fresh = false;
-			} else if d < 0x8000 && d <= 128 {
+			} else if d <= 128 {
 				// Small forward gap: every missing seq waits a little first (the reorder wait,
 				// plus FEC's go while parity flows); `take_due_fec_nacks` sends it after.
 				for i in 1..d {
