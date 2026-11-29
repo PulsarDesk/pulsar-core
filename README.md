@@ -22,7 +22,8 @@
 > [!TIP]
 > **Looking for the app?** This is a library for developers. To use Pulsar, get
 > **[Pulsar Desktop](https://github.com/PulsarDesk/pulsar-desktop)** (Windows, macOS, Linux) or
-> **[Pulsar Mobile](https://github.com/PulsarDesk/pulsar-mobile)** (Android).
+> **[Pulsar Mobile](https://github.com/PulsarDesk/pulsar-mobile)** (Android), or
+> **[Pulsar for PS5](https://github.com/PulsarDesk/pulsar-embedded)** (a jailbroken PS5).
 
 ## 🧩 Where it fits
 
@@ -104,6 +105,7 @@ Open an issue in this repository only for problems with the library itself.
 |---|---|---|
 | 🖥️ | [**Pulsar Desktop**](https://github.com/PulsarDesk/pulsar-desktop) | Pulsar for Windows, macOS and Linux |
 | 📱 | [**Pulsar Mobile**](https://github.com/PulsarDesk/pulsar-mobile) | Pulsar for Android phones, tablets and TVs |
+| 🎮 | [**Pulsar for PS5**](https://github.com/PulsarDesk/pulsar-embedded) | Pulsar on a jailbroken PS5, as a client and a host (TVs planned) |
 | 🛰️ | [**Pulsar Relay**](https://github.com/PulsarDesk/relay) | Run your own Pulsar server |
 | 📨 | [**pulsar-proto**](https://github.com/PulsarDesk/pulsar-proto) | The protocol between apps and the relay |
 
