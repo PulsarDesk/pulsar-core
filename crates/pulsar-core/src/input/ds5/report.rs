@@ -248,14 +248,20 @@ impl SetState {
 
 	/// While Pulsar plays the session's audio through the headphones: never let the host's
 	/// mute (its virtual pad's speaker mute also sets HeadphoneMute, `ds5::audio::Volume`)
-	/// silence the jack, and give the headphones a volume when the game set none.
+	/// silence the jack, and give the headphones a volume when the game set none. A host
+	/// whose states carry no headphone volume at all (a PS5 host: its virtual pad reports
+	/// rumble, triggers and light bar only) gets one written too; otherwise the pad keeps
+	/// its own headphone volume, which stays at zero on a pad no console has set up.
 	pub fn unmute_headphones(&mut self) {
 		use flag::*;
 		let s = &mut self.0;
 		if s[1] & B1_AUDIO_MUTE != 0 {
 			s[MUTE_BITS] &= !HEADPHONE_MUTE;
 		}
-		if s[0] & B0_HEADPHONE_VOLUME != 0 && s[HEADPHONE_VOLUME] == 0 {
+		if s[0] & B0_HEADPHONE_VOLUME == 0 {
+			s[0] |= B0_HEADPHONE_VOLUME;
+			s[HEADPHONE_VOLUME] = DEFAULT_HEADPHONE_VOLUME;
+		} else if s[HEADPHONE_VOLUME] == 0 {
 			s[HEADPHONE_VOLUME] = DEFAULT_HEADPHONE_VOLUME;
 		}
 	}
@@ -425,6 +431,19 @@ mod tests {
 		quiet.0[9] = 0x40;
 		quiet.unmute_headphones();
 		assert_eq!(quiet.0[9], 0x40, "mute byte not enabled: left alone");
+
+		// A host that never sends a headphone volume (PS5): the route writes one.
+		let mut ps5 = SetState::default();
+		ps5.0[0] = flag::B0_RIGHT_TRIGGER | flag::B0_LEFT_TRIGGER;
+		ps5.unmute_headphones();
+		assert_ne!(ps5.0[0] & flag::B0_HEADPHONE_VOLUME, 0);
+		assert_eq!(ps5.0[4], DEFAULT_HEADPHONE_VOLUME);
+		// A volume the host did set is kept.
+		let mut set = SetState::default();
+		set.0[0] = flag::B0_HEADPHONE_VOLUME;
+		set.0[4] = 0x30;
+		set.unmute_headphones();
+		assert_eq!(set.0[4], 0x30);
 	}
 
 	#[test]

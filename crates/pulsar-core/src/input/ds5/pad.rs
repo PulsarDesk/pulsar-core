@@ -39,6 +39,9 @@ const FRAME: Duration = Duration::from_micros(10_667);
 /// FIFO bound, in frames; the oldest is dropped when full.
 const MAX_QUEUED: usize = 8;
 /// Least gap between two state writes (coalescing; games may write 0x02 at 1 kHz).
+/// The pad-side buffer length byte of the BT audio reports while the session audio plays on
+/// the headphones ([`Pad::set_headset_route`]); the byte is valid 16..=128 (default 48).
+pub const HEADSET_BUFFER_LEN: u8 = 96;
 const STATE_MIN_GAP: Duration = Duration::from_millis(4);
 /// Least gap between two rumble-fallback updates (ZerkSense5 sends rumble ≤ 1 per 10 ms).
 const FALLBACK_GAP: Duration = Duration::from_millis(10);
@@ -223,9 +226,19 @@ impl Pad {
 	}
 
 	/// The session's audio is (or is no longer) played on the jack.
+	///
+	/// While routed, the BT audio reports ask the pad for a deeper buffer
+	/// ([`HEADSET_BUFFER_LEN`]): session audio comes over the network in bursts, and with the
+	/// default depth the headphones crackled now and then over Bluetooth (heard on a PS5 host
+	/// session, 2026-12-01; clean over USB and with the deeper buffer).
 	pub fn set_headset_route(&mut self, on: bool) {
 		if self.headset_route != on {
 			self.headset_route = on;
+			self.audio.buffer_len = if on {
+				HEADSET_BUFFER_LEN
+			} else {
+				super::bt_audio::DEFAULT_BUFFER_LEN
+			};
 			if !on {
 				self.drop_session_audio();
 			}
@@ -553,6 +566,17 @@ mod tests {
 			vec![0x09, 0x20, 0x22, 0x05]
 		);
 		pad
+	}
+
+	#[test]
+	fn the_headset_route_asks_the_pad_for_a_deeper_buffer() {
+		let mut io = Mock::default();
+		let mut pad = bt_pad(&mut io);
+		assert_eq!(pad.audio.buffer_len, super::super::bt_audio::DEFAULT_BUFFER_LEN);
+		pad.set_headset_route(true);
+		assert_eq!(pad.audio.buffer_len, HEADSET_BUFFER_LEN);
+		pad.set_headset_route(false);
+		assert_eq!(pad.audio.buffer_len, super::super::bt_audio::DEFAULT_BUFFER_LEN);
 	}
 
 	#[test]
