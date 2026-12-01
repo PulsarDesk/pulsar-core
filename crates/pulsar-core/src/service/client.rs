@@ -26,6 +26,26 @@ pub async fn request_games(session: &mut Session) -> Result<Vec<GameInfo>, ConnE
 	Ok(Vec::new())
 }
 
+/// Client: ask the host for one game's large art (see `Msg::GameArt`). `Ok(Some(url))` is
+/// the host's answer (empty = it has none for that game); `Ok(None)` = no answer in time —
+/// an old host that does not know the message, or a lost datagram.
+pub async fn request_game_art(session: &mut Session, id: &str) -> Result<Option<String>, ConnError> {
+	session.send(&enc(&Msg::GameArt(id.to_string()))).await?;
+	for _ in 0..MAX_WAIT_MSGS {
+		match tokio::time::timeout(std::time::Duration::from_secs(3), session.recv()).await {
+			Ok(Some(bytes)) => {
+				if let Some(Msg::GameArtReply(got, url)) = dec(&bytes) {
+					if got == id {
+						return Ok(Some(url));
+					}
+				}
+			}
+			Ok(None) | Err(_) => break,
+		}
+	}
+	Ok(None)
+}
+
 /// Client: ask the host what it can actually stream (validated codec + encoder caps,
 /// best-first). An ERROR (`TimedOut`) when no answer came: "no answer" is not "an old host
 /// with no features" — defaulting to empty caps used to turn a dropped caps exchange into a
@@ -232,6 +252,20 @@ pub fn is_bye(bytes: &[u8]) -> bool {
 /// Decode a received frame as a side-channel [`DataMsg`], if it is one. Lets a
 /// caller that owns the session's read side (e.g. the client's hold loop) pull
 /// out clipboard/chat/etc. without depending on the private `Msg` enum.
+/// Client: send a `GameArt` request without waiting (for a caller that owns the read side
+/// and also watches other messages, such as the host's identity, while the art comes in).
+pub async fn send_game_art_request(session: &mut Session, id: &str) -> Result<(), ConnError> {
+	session.send(&enc(&Msg::GameArt(id.to_string()))).await
+}
+
+/// Client: a `GameArtReply` (game id, `data:` URL; empty = none), if `bytes` is one.
+pub fn decode_game_art(bytes: &[u8]) -> Option<(String, String)> {
+	match dec(bytes) {
+		Some(Msg::GameArtReply(id, url)) => Some((id, url)),
+		_ => None,
+	}
+}
+
 pub fn decode_data(bytes: &[u8]) -> Option<DataMsg> {
 	match dec(bytes) {
 		Some(Msg::Data(d)) => Some(d),

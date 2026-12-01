@@ -27,8 +27,8 @@ pub use auth::{
 	TotpReply,
 };
 pub use client::{
-	decode_data, decode_windows, is_bye, is_pong, pair_exchange, query_stream_caps, query_windows, request_games,
-	request_launch, request_stream, run_probe, send_bye, send_bye_via, send_data, send_data_via, send_input,
+	decode_data, decode_game_art, decode_windows, is_bye, is_pong, pair_exchange, query_stream_caps, query_windows, request_game_art,
+	request_games, request_launch, request_stream, run_probe, send_bye, send_bye_via, send_data, send_data_via, send_game_art_request, send_input,
 	send_input_via, send_keepalive, send_query_windows, PAIR_WAIT,
 };
 pub use host::{serve, serve_with, DataHandlers};
@@ -99,6 +99,13 @@ enum Msg {
 	AuthPakeReply(pake::Reply),
 	/// Client → host: which slot matched + the client key-confirmation MAC.
 	AuthPakeConfirm(pake::Confirm),
+	/// Client → host: the large art (key art / launcher background) of one game from the
+	/// `Games` list. Asked one game at a time, after the list, because a list with large
+	/// pictures does not fit in one datagram. An old host never replies (unknown message).
+	GameArt(String),
+	/// Host → client reply to `GameArt`: the game id and its art as a `data:` URL (a JPEG
+	/// that fits in one datagram); empty when the host has none for that game.
+	GameArtReply(String, String),
 }
 
 /// A short, human-typable one-time password like `7yf2-qk9p` (no ambiguous chars).

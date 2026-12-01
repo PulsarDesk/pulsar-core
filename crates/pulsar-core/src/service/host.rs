@@ -67,6 +67,9 @@ pub struct DataHandlers {
 	/// ([`DataMsg::AudioAppMute`]: key, muted). Default no-op: a host that cannot leave apps out
 	/// never sends [`DataMsg::AudioApps`], so its clients never ask.
 	pub on_audio_app_mute: Box<dyn FnMut(String, bool) + Send>,
+	/// The large art of one game (the `GameArt` reply): a `data:` URL small enough for one
+	/// datagram (keep the JPEG under ~36 KB), or empty when there is none. Default empty.
+	pub game_art: Box<dyn Fn(&str) -> String + Send>,
 	/// Host-initiated re-stream injection. When the host detects its OWN display mode changed
 	/// mid-session (resolution / refresh rate), a watcher re-sends the last [`StreamReq`] here so
 	/// the capture restarts at the new geometry — the ffmpeg (x11grab/gdigrab/avfoundation) and
@@ -106,6 +109,7 @@ impl Default for DataHandlers {
 			on_pair: Box::new(|_| {}),
 			on_call: Box::new(|_| {}),
 			on_audio_app_mute: Box::new(|_, _| {}),
+			game_art: Box::new(|_| String::new()),
 		}
 	}
 }
@@ -277,6 +281,10 @@ pub async fn serve_with(
 			}
 			Some(Msg::ListGames) => {
 				let _ = session.send(&enc(&Msg::Games(games()))).await;
+			}
+			Some(Msg::GameArt(id)) => {
+				let art = (data.game_art)(&id);
+				let _ = session.send(&enc(&Msg::GameArtReply(id, art))).await;
 			}
 			Some(Msg::QueryStreamCaps) => {
 				let _ = session
