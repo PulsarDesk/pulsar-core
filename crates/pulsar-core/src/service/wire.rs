@@ -660,6 +660,14 @@ enum DataMsgWire {
 	Call(CallSignal),
 	AudioApps(Vec<AudioAppInfo>),
 	AudioAppMute { key: String, muted: bool },
+	WakeInfo {
+		#[serde(default)]
+		mac: String,
+		#[serde(default)]
+		credential: u64,
+		#[serde(default)]
+		port: u16,
+	},
 }
 
 impl From<DataMsgWire> for DataMsg {
@@ -712,6 +720,7 @@ impl From<DataMsgWire> for DataMsg {
 			DataMsgWire::Call(c) => DataMsg::Call(c),
 			DataMsgWire::AudioApps(a) => DataMsg::AudioApps(a),
 			DataMsgWire::AudioAppMute { key, muted } => DataMsg::AudioAppMute { key, muted },
+			DataMsgWire::WakeInfo { mac, credential, port } => DataMsg::WakeInfo { mac, credential, port },
 		}
 	}
 }
@@ -1007,6 +1016,20 @@ pub enum DataMsg {
 	/// Client → host: leave the app `key` ([`AudioAppInfo::key`]) out of this session's audio
 	/// (`muted`), or put it back. The host answers with a fresh [`DataMsg::AudioApps`].
 	AudioAppMute { key: String, muted: bool },
+	/// Host → a client it trusts (paired or let in by password): how to wake this host from rest on
+	/// its LAN. A PS5 host sends its Remote Play wake credential: the client sends a DDP `WAKEUP`
+	/// (UDP `port`, 9302 on a PS5) with `user-credential:<credential>` to the console's address,
+	/// and to the broadcast address while it is asleep. `mac` is the console's Ethernet / Wi-Fi
+	/// address (for a client that also sends a classic magic packet). Appended for additive wire
+	/// compat: an old client ignores it.
+	WakeInfo {
+		#[serde(default)]
+		mac: String,
+		#[serde(default)]
+		credential: u64,
+		#[serde(default)]
+		port: u16,
+	},
 }
 
 /// One application playing sound on the host ([`DataMsg::AudioApps`]).
@@ -1099,6 +1122,9 @@ mod tests {
 		assert!(req.hdr && !req.hdr10);
 		let json = r#"{"port":5000,"codec":"h265","encoder":"auto","width":0,"height":0,"hdr10":true}"#;
 		assert!(serde_json::from_str::<StreamReq>(json).unwrap().hdr10);
+		// WakeInfo round-trips (an old client ignores it as an unknown variant).
+		let w = DataMsg::WakeInfo { mac: "aa:bb:cc:dd:ee:ff".into(), credential: 305419896, port: 9302 };
+		assert_eq!(serde_json::from_str::<DataMsg>(&serde_json::to_string(&w).unwrap()).unwrap(), w);
 		// An old client ignores an unknown HdrMeta: it must still be a decodable variant here.
 		let m = DataMsg::HdrMeta { sdr_white_nits: 203, peak_nits: 1000 };
 		let back: DataMsg = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();

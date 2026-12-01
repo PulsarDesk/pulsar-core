@@ -29,6 +29,7 @@ pub mod overlay_macos;
 pub mod pipeline;
 pub mod service;
 pub mod totp;
+pub mod wake;
 pub mod window_capture;
 /// X11 window enumeration + launched-game window lookup (per-window capture target, Linux).
 pub mod x11win;

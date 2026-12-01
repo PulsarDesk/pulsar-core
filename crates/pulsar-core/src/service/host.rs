@@ -350,6 +350,7 @@ pub async fn serve_with(
 				| DataMsg::StreamedDisplay(_)
 				| DataMsg::PadUnavailable { .. }
 				| DataMsg::HdrMeta { .. }
+				| DataMsg::WakeInfo { .. }
 				| DataMsg::InputUnavailable { .. } => {}
 				DataMsg::Rumble { .. } => {}
 				m @ (DataMsg::Ds5Caps { .. } | DataMsg::Ds5Feature { .. }) => (data.on_ds5)(m),
