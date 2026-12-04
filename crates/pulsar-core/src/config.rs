@@ -191,6 +191,14 @@ pub struct Config {
 	/// turn it off for everyone with [`Self::show_remote_cursor`].
 	#[serde(default = "default_true")]
 	pub share_cursor_label: bool,
+	/// Host: a new session starts view-only (its input is ignored) until the host user allows control for it
+	/// (Connections window). Settings → Security; default off.
+	#[serde(default)]
+	pub start_view_only: bool,
+	/// Client: a new session only watches; this device sends the host no input until the user allows it in the
+	/// Pulsar menu. Settings → Security; default off.
+	#[serde(default)]
+	pub watch_only: bool,
 }
 
 /// What a host's live one-time-password store must do after a settings change: `Some(true)`
@@ -244,6 +252,8 @@ impl Default for Config {
 			show_remote_cursor: true,
 			pre_optimize_stream: true,
 			share_cursor_label: true,
+			start_view_only: false,
+			watch_only: false,
 		}
 	}
 }
@@ -628,6 +638,8 @@ mod tests {
 		assert!(c.unattended_access);
 		assert!(c.transmit_audio); // default-true
 		assert!(!c.mute_host_audio); // default-false
+		// Control starts as it always did: the host grants it, the client sends input.
+		assert!(!c.start_view_only && !c.watch_only);
 	}
 
 	#[test]

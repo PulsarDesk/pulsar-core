@@ -33,6 +33,9 @@ pub mod wheel;
 /// kind, no delay for the event that starts a burst, edges keep their order).
 pub mod coalesce;
 
+/// Client: the keys, buttons and pads it holds down on the host, to let go of them when it stops sending input.
+pub mod held;
+
 /// macOS host: the display behind an avfoundation capture device (pointer / pen geometry).
 pub mod avf_screens;
 
