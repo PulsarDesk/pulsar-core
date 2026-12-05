@@ -340,12 +340,17 @@ impl Node {
 						let proof = self.build_auth_proof(nonce);
 						let _ = self
 							.sock
-							.send_to(&encode(&self.register_msg_with(Some(proof))), self.relay)
+							.send_to(&self.register_bytes(Some(proof)), self.relay)
 							.await;
 					} else {
 						tracing::warn!("relay re-auth needed but no usable credentials — awaiting app re-login");
 					}
 				}
+			}
+			// The relay wants proof that we hold our private key before it registers us (it
+			// only asks clients that sent a RegisterExt). Answer and re-send the Register.
+			RelayMsg::PopChallenge { nonce, relay_pk } => {
+				self.answer_pop_challenge(nonce, relay_pk).await;
 			}
 			RelayMsg::Error { code, message } => {
 				tracing::warn!(?code, message, "relay error");
@@ -403,7 +408,7 @@ impl Node {
 				if code == ErrCode::NotRegistered {
 					let _ = self
 						.sock
-						.send_to(&encode(&self.register_msg()), self.relay)
+						.send_to(&self.register_bytes(self.key_only_proof()), self.relay)
 						.await;
 				}
 			}

@@ -602,3 +602,68 @@ async fn media_frames_ride_the_session_alongside_control() {
 	}
 	assert_eq!((vids, auds, ctrls), (1, 1, 1));
 }
+
+/// A relay that requires proof of key possession registers a current client (it answers
+/// the challenge with its identity key), also through a password challenge, and two such
+/// clients still connect through it.
+#[tokio::test]
+async fn proof_of_possession_relay_registers_and_connects() {
+	use pulsar_core::{Identity, RelayCreds};
+	use pulsar_relay::{Relay, RelayAuth};
+
+	let relay = Relay::bind("127.0.0.1:0".parse().unwrap())
+		.await
+		.unwrap()
+		.with_require_pop(true);
+	let addr = relay.local_addr().unwrap();
+	let _h = tokio::spawn(relay.run());
+	let a = Node::bind(LOCAL.parse().unwrap(), addr, NetworkMode::RelayOnly)
+		.await
+		.unwrap();
+	let b = Node::bind(LOCAL.parse().unwrap(), addr, NetworkMode::RelayOnly)
+		.await
+		.unwrap();
+	a.register().await.expect("proof answered");
+	let id_b = b.register().await.expect("proof answered");
+	let mut sess = a
+		.connect(id_b)
+		.await
+		.expect("connects through a proof-requiring relay");
+	let mut host = timeout(Duration::from_secs(2), b.next_incoming())
+		.await
+		.expect("host gets the session")
+		.unwrap();
+	sess.send(b"ping").await.unwrap();
+	let got = timeout(Duration::from_secs(2), host.recv())
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(got, b"ping");
+
+	// Proof + password on the same registration.
+	let relay = Relay::bind("127.0.0.1:0".parse().unwrap())
+		.await
+		.unwrap()
+		.with_require_pop(true)
+		.with_auth(RelayAuth {
+			password: Some("s3cret".into()),
+			totp_secret: None,
+			require_e2e: false,
+		});
+	let addr = relay.local_addr().unwrap();
+	let _h2 = tokio::spawn(relay.run());
+	let n = Node::bind_with_identity_creds(
+		LOCAL.parse().unwrap(),
+		addr,
+		NetworkMode::Auto,
+		"pc".into(),
+		Identity::generate(),
+		RelayCreds {
+			password: Some("s3cret".into()),
+			..RelayCreds::none()
+		},
+	)
+	.await
+	.unwrap();
+	n.register().await.expect("proof and password both pass");
+}

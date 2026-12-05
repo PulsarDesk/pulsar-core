@@ -60,6 +60,11 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   secrecy) when the peer sends one — relay blob extension `ver||caps||eph` after the
   always-written 6-byte LAN slot, direct-IP `Hello2/HelloAck2`; old peers → v2 key.
   `Session::binding()` = channel binding (differs on MITM legs).
+  **Relay proof of possession:** every `Register` goes out as `Node::register_bytes`
+  (pulsar-proto `RegisterExt` appended; old relays ignore it). A `RelayMsg::PopChallenge` is
+  answered in `answer_pop_challenge` with `Identity::pop_proof` (X25519 with the relay's
+  one-off key) and the interrupted Register (same `last_auth`) is re-sent; capped at 4
+  answers per 10 s.
 - `config.rs` — persisted JSON config; `DEFAULT_RELAY = "relay.pulsardesk.com"` — the
   official public relay, written without a port because 21116 is implied when an address
   carries none (users can point at a self-hosted/local one, with or without a port);

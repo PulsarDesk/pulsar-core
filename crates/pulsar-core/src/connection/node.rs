@@ -57,6 +57,14 @@ pub struct Node {
 	pub(super) portmap_started: std::sync::atomic::AtomicBool,
 	/// Signalled by `Drop`: the port-mapping keeper deletes the router mapping and exits.
 	pub(super) portmap_stop: Arc<Notify>,
+	/// Our answer to the relay's latest proof-of-possession challenge, sent with every
+	/// `Register` (see [`Self::register_bytes`]); `None` until the relay asks.
+	pub(super) pop: std::sync::Mutex<Option<pulsar_proto::PopProof>>,
+	/// The auth proof the last `Register` carried, re-sent when a `PopChallenge` interrupts it.
+	pub(super) last_auth: std::sync::Mutex<Option<pulsar_proto::AuthProof>>,
+	/// `PopChallenge`s answered in the current 10 s window: (window start, count). Caps the
+	/// answers so a misbehaving relay can't make us loop.
+	pub(super) pop_answers: std::sync::Mutex<(std::time::Instant, u32)>,
 }
 
 /// Credentials a node offers to a relay that requires authentication (v4). Both optional;
@@ -196,6 +204,9 @@ impl Node {
 			port_mapping: std::sync::atomic::AtomicBool::new(true),
 			portmap_started: std::sync::atomic::AtomicBool::new(false),
 			portmap_stop: Arc::new(Notify::new()),
+			pop: std::sync::Mutex::new(None),
+			last_auth: std::sync::Mutex::new(None),
+			pop_answers: std::sync::Mutex::new((std::time::Instant::now(), 0)),
 		});
 		let weak = Arc::downgrade(&node);
 		// Mid-session direct/relay re-evaluation (path.rs); exits at once outside `Auto`.
@@ -207,7 +218,7 @@ impl Node {
 	/// A key-only [`AuthProof`] for the OPENING registration: a device that already holds
 	/// an access key presents it up front, so an authenticated relay lets it in without
 	/// ever issuing a challenge (no prompt). `None` when we hold no key.
-	fn key_only_proof(&self) -> Option<pulsar_proto::AuthProof> {
+	pub(super) fn key_only_proof(&self) -> Option<pulsar_proto::AuthProof> {
 		let key = self.relay_creds.lock().unwrap().key.clone()?;
 		Some(pulsar_proto::AuthProof {
 			nonce: [0u8; 16],
@@ -359,14 +370,6 @@ impl Node {
 		self.version_error.clone()
 	}
 
-	/// The relay registration message. One encoding for both the initial
-	/// `register()` and the `NotRegistered` re-register (relay restart / >TTL
-	/// outage): the relay maps pubkey → id, so re-sending this reissues the
-	/// SAME 9-digit ID.
-	pub(super) fn register_msg(&self) -> ClientMsg {
-		self.register_msg_with(None)
-	}
-
 	/// The registration message, optionally carrying an [`AuthProof`] answer to a relay's
 	/// `AuthRequired` challenge (v4). `auth` is `None` on the first attempt and on open relays.
 	pub(super) fn register_msg_with(&self, auth: Option<pulsar_proto::AuthProof>) -> ClientMsg {
@@ -376,6 +379,43 @@ impl Node {
 			name: Some(self.name.clone()),
 			auth,
 		}
+	}
+
+	/// A `Register` datagram: the message plus a [`pulsar_proto::RegisterExt`] that tells the
+	/// relay we can prove possession of our key (and carries the proof once it asked). A
+	/// relay that predates the extension ignores the trailing bytes.
+	pub(super) fn register_bytes(&self, auth: Option<pulsar_proto::AuthProof>) -> Vec<u8> {
+		*self.last_auth.lock().unwrap() = auth.clone();
+		let ext = pulsar_proto::RegisterExt {
+			pop: self.pop.lock().unwrap().clone(),
+		};
+		pulsar_proto::encode_register(&self.register_msg_with(auth), &ext)
+	}
+
+	/// Answer a relay's `PopChallenge` (at most 4 per 10 s): store the proof and re-send the
+	/// interrupted `Register` with it.
+	pub(super) async fn answer_pop_challenge(&self, nonce: [u8; 16], relay_pk: [u8; 32]) {
+		{
+			let mut a = self.pop_answers.lock().unwrap();
+			if a.0.elapsed() > Duration::from_secs(10) {
+				*a = (std::time::Instant::now(), 0);
+			}
+			if a.1 >= 4 {
+				tracing::warn!("relay keeps re-challenging our key proof — not answering");
+				return;
+			}
+			a.1 += 1;
+		}
+		let Some(proof) = self.identity.pop_proof(nonce, relay_pk) else {
+			tracing::warn!("relay sent an unusable key-proof challenge — ignored");
+			return;
+		};
+		*self.pop.lock().unwrap() = Some(proof);
+		let auth = self.last_auth.lock().unwrap().clone();
+		let _ = self
+			.sock
+			.send_to(&self.register_bytes(auth), self.relay)
+			.await;
 	}
 
 	/// Build the [`AuthProof`] for a challenge `nonce` from our stored credentials. Returns
@@ -411,7 +451,7 @@ impl Node {
 		let id = loop {
 			attempts += 1;
 			self.sock
-				.send_to(&encode(&self.register_msg_with(proof.take())), self.relay)
+				.send_to(&self.register_bytes(proof.take()), self.relay)
 				.await?;
 			// Wait for a DEFINITIVE registration outcome, tolerating spurious wakeups. The
 			// relay's `Registered`/`Error` handlers double-notify (`notify_waiters` +

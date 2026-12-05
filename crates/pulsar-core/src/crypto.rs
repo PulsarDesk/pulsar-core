@@ -123,6 +123,25 @@ impl Identity {
 		Self { secret, public }
 	}
 
+	/// Answer a relay's proof-of-possession challenge: `X25519(secret, relay_pk)` folded into
+	/// [`pulsar_proto::pop_proof`]. `None` for a low-order `relay_pk` (an all-zero shared
+	/// secret proves nothing, so a relay offering one is not answered).
+	pub fn pop_proof(&self, nonce: [u8; 16], relay_pk: [u8; 32]) -> Option<pulsar_proto::PopProof> {
+		let shared = self.secret.diffie_hellman(&PublicKey::from(relay_pk));
+		if !shared.was_contributory() {
+			return None;
+		}
+		Some(pulsar_proto::PopProof {
+			nonce,
+			mac: pulsar_proto::pop_proof(
+				shared.as_bytes(),
+				&nonce,
+				&self.public.to_bytes(),
+				&relay_pk,
+			),
+		})
+	}
+
 	/// Reconstruct from persisted secret bytes.
 	pub fn from_secret_bytes(bytes: [u8; 32]) -> Self {
 		let secret = StaticSecret::from(bytes);
