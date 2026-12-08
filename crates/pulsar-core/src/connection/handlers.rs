@@ -203,7 +203,7 @@ impl Node {
 					self.id_changed.notify_one();
 				}
 			}
-			RelayMsg::HeartbeatAck => {}
+			RelayMsg::HeartbeatAck => self.on_heartbeat_ack(),
 			RelayMsg::Incoming {
 				from,
 				from_addr,

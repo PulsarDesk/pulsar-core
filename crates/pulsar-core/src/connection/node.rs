@@ -18,6 +18,70 @@ fn new_session_id() -> SessionId {
 	rand::random::<u64>() & ((1u64 << 53) - 1)
 }
 
+/// Bytes this process moved over its Pulsar sockets (every node): received, and sent on the
+/// session data path + relay heartbeats — in all, and the part to / from the relay. The
+/// app's "data used" counters.
+static TRAFFIC_RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRAFFIC_TX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RELAY_RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RELAY_TX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Data used since the app started, bytes.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct Traffic {
+	/// Everything Pulsar received / sent (direct and relayed).
+	pub rx: u64,
+	pub tx: u64,
+	/// The part that went through the relay.
+	pub relay_rx: u64,
+	pub relay_tx: u64,
+}
+
+pub fn traffic() -> Traffic {
+	use std::sync::atomic::Ordering::Relaxed;
+	Traffic {
+		rx: TRAFFIC_RX.load(Relaxed),
+		tx: TRAFFIC_TX.load(Relaxed),
+		relay_rx: RELAY_RX.load(Relaxed),
+		relay_tx: RELAY_TX.load(Relaxed),
+	}
+}
+pub(super) fn count_tx(n: usize, to_relay: bool) {
+	use std::sync::atomic::Ordering::Relaxed;
+	TRAFFIC_TX.fetch_add(n as u64, Relaxed);
+	if to_relay {
+		RELAY_TX.fetch_add(n as u64, Relaxed);
+	}
+}
+
+/// Round trips to the relay, timed from each `Heartbeat` to its `HeartbeatAck` (acks carry no
+/// id, and a relay answers in order, so the oldest unanswered send is the one acked; sends
+/// unanswered after [`RELAY_ACK_TIMEOUT`] count as lost).
+#[derive(Default)]
+pub(super) struct RelayRtt {
+	pending: std::collections::VecDeque<std::time::Instant>,
+	samples: std::collections::VecDeque<f32>,
+	sent: u64,
+	acked: u64,
+	last_ack: Option<std::time::Instant>,
+	last_probe: Option<std::time::Instant>,
+}
+const RELAY_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Samples kept for the app's graph.
+const RELAY_SAMPLES: usize = 60;
+
+/// The relay link as the app shows it.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct RelayStats {
+	/// Recent round trips, oldest first, milliseconds.
+	pub rtt_ms: Vec<f32>,
+	/// Heartbeats sent / answered since the node started.
+	pub sent: u64,
+	pub acked: u64,
+	/// Milliseconds since the relay last answered (`None` = never).
+	pub last_ack_ms: Option<u64>,
+}
+
 /// A Pulsar endpoint: one UDP socket, one identity, talking to one relay.
 pub struct Node {
 	pub(super) sock: Arc<UdpSocket>,
@@ -65,6 +129,8 @@ pub struct Node {
 	/// `PopChallenge`s answered in the current 10 s window: (window start, count). Caps the
 	/// answers so a misbehaving relay can't make us loop.
 	pub(super) pop_answers: std::sync::Mutex<(std::time::Instant, u32)>,
+	/// Heartbeat round trips to the relay (see [`RelayRtt`]).
+	pub(super) relay_rtt: std::sync::Mutex<RelayRtt>,
 }
 
 /// Credentials a node offers to a relay that requires authentication (v4). Both optional;
@@ -207,6 +273,7 @@ impl Node {
 			pop: std::sync::Mutex::new(None),
 			last_auth: std::sync::Mutex::new(None),
 			pop_answers: std::sync::Mutex::new((std::time::Instant::now(), 0)),
+			relay_rtt: std::sync::Mutex::new(RelayRtt::default()),
 		});
 		let weak = Arc::downgrade(&node);
 		// Mid-session direct/relay re-evaluation (path.rs); exits at once outside `Auto`.
@@ -898,7 +965,11 @@ pub(super) async fn recv_loop(weak: Weak<Node>) {
 				continue;
 			}
 		};
+		TRAFFIC_RX.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
 		let Some(node) = weak.upgrade() else { break };
+		if from == node.relay {
+			RELAY_RX.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+		}
 		node.handle_datagram(&buf[..n], from).await;
 	}
 }
@@ -915,10 +986,71 @@ pub(super) async fn heartbeat_loop(weak: Weak<Node>) {
 			g.self_id.zip(g.token)
 		};
 		if let Some((id, token)) = creds {
-			let _ = node
-				.sock
-				.send_to(&encode(&ClientMsg::Heartbeat { id, token }), node.relay)
-				.await;
+			node.send_heartbeat(id, token).await;
+		}
+	}
+}
+
+impl Node {
+	/// One heartbeat, timed for [`Node::relay_stats`].
+	pub(super) async fn send_heartbeat(&self, id: pulsar_proto::DeviceId, token: pulsar_proto::Token) {
+		let msg = encode(&ClientMsg::Heartbeat { id, token });
+		if self.sock.send_to(&msg, self.relay).await.is_ok() {
+			count_tx(msg.len(), true);
+			let mut r = self.relay_rtt.lock().unwrap_or_else(|e| e.into_inner());
+			let now = std::time::Instant::now();
+			r.sent += 1;
+			r.pending.push_back(now);
+			while r.pending.len() > 16 {
+				r.pending.pop_front();
+			}
+		}
+	}
+
+	/// A `HeartbeatAck` arrived: time the oldest heartbeat still in time.
+	pub(super) fn on_heartbeat_ack(&self) {
+		let mut r = self.relay_rtt.lock().unwrap_or_else(|e| e.into_inner());
+		let now = std::time::Instant::now();
+		while r.pending.front().is_some_and(|t| now.duration_since(*t) > RELAY_ACK_TIMEOUT) {
+			r.pending.pop_front();
+		}
+		let Some(sent) = r.pending.pop_front() else { return };
+		r.acked += 1;
+		r.last_ack = Some(now);
+		r.samples.push_back(now.duration_since(sent).as_secs_f32() * 1000.0);
+		while r.samples.len() > RELAY_SAMPLES {
+			r.samples.pop_front();
+		}
+	}
+
+	/// Measure the relay now (an extra heartbeat; at most one a second) — for the app's live
+	/// graph while it is on screen. No-op before registration.
+	pub async fn probe_relay(&self) {
+		{
+			let mut r = self.relay_rtt.lock().unwrap_or_else(|e| e.into_inner());
+			let now = std::time::Instant::now();
+			if r.last_probe.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(900)) {
+				return;
+			}
+			r.last_probe = Some(now);
+		}
+		let creds = {
+			let g = self.inner.lock().await;
+			g.self_id.zip(g.token)
+		};
+		if let Some((id, token)) = creds {
+			self.send_heartbeat(id, token).await;
+		}
+	}
+
+	/// The relay link's recent round trips and answer rate.
+	pub fn relay_stats(&self) -> RelayStats {
+		let r = self.relay_rtt.lock().unwrap_or_else(|e| e.into_inner());
+		RelayStats {
+			rtt_ms: r.samples.iter().copied().collect(),
+			sent: r.sent,
+			acked: r.acked,
+			last_ack_ms: r.last_ack.map(|t| t.elapsed().as_millis() as u64),
 		}
 	}
 }

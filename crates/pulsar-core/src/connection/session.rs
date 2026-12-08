@@ -238,5 +238,6 @@ async fn send_payload(node: &Arc<Node>, id: SessionId, payload: &[u8]) -> Result
 		}
 	};
 	node.sock.send_to(&frame, dest).await?;
+	super::node::count_tx(frame.len(), dest == node.relay);
 	Ok(())
 }

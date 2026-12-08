@@ -36,7 +36,7 @@ mod portmap;
 mod session;
 mod types;
 
-pub use node::{Node, RelayCreds};
+pub use node::{Node, RelayCreds, RelayStats, Traffic, traffic};
 pub use session::{Session, SessionSender};
 
 use types::{Inner, SessionState};
