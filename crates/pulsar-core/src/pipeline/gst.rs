@@ -253,8 +253,10 @@ pub fn wayland_pipeline_conv(
 	// ScreenCast node dies PipeWire re-links a *lingering* src to the default video source =
 	// v4l2 webcam) is prevented at the source instead: `WaylandCapture::{stop,drop}` kill the
 	// gst child BEFORE closing the portal session, so no src outlives its node to be re-linked.
+	// Older pipewiresrc defaults to eight buffers; newer KWin can offer fewer.
+	// Set only the minimum, leaving the upper bound and autoconnect unchanged.
 	format!(
-		"pipewiresrc fd={fd} path={node_id} do-timestamp=true keepalive-time=1000 \
+		"pipewiresrc fd={fd} path={node_id} min-buffers=1 do-timestamp=true keepalive-time=1000 \
 		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
 		 ! {convert}! {fragment} \
 		 ! udpsink host={ip} port={port} sync=false"
@@ -477,5 +479,19 @@ impl EncodeTimer {
 	/// Raw frames currently inside the encoder.
 	pub fn inflight(&self) -> usize {
 		self.inflight.len()
+	}
+}
+
+#[cfg(test)]
+mod wayland_buffer_tests {
+	use super::*;
+
+	#[test]
+	fn wayland_pipeline_allows_smaller_pipewire_buffer_pools() {
+		let fragment = encoder_fragment(GstEncoder::X264, VCodec::H264, 4000, 60).unwrap();
+		for size in [None, Some((1280, 720))] {
+			let desc = wayland_pipeline_sized(7, 42, &fragment, "127.0.0.1", 9, size);
+			assert!(desc.starts_with("pipewiresrc fd=7 path=42 min-buffers=1 "));
+		}
 	}
 }
