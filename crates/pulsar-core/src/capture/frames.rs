@@ -59,8 +59,10 @@ pub type FrameEncoderFactory = Box<dyn FnMut(u32, u32) -> Result<Box<dyn FrameEn
 
 /// The `gst-launch` description of the raw-frame pipeline (see the module doc).
 pub(crate) fn pipeline_desc(fd: i32, node_id: u32) -> String {
+	// Older pipewiresrc defaults to eight buffers; newer KWin can offer fewer.
+	// Allow allocation to negotiate instead of failing when those ranges do not overlap.
 	format!(
-		"pipewiresrc fd={fd} path={node_id} do-timestamp=true keepalive-time=1000 \
+		"pipewiresrc fd={fd} path={node_id} min-buffers=1 do-timestamp=true keepalive-time=1000 \
 		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
 		 ! videoconvert n-threads=0 ! video/x-raw,format=NV12,colorimetry=bt709 \
 		 ! fakesink name={SINK_NAME} sync=false signal-handoffs=true"
@@ -243,7 +245,7 @@ mod tests {
 	#[test]
 	fn pipeline_desc_ends_in_a_handoff_sink() {
 		let d = pipeline_desc(7, 42);
-		assert!(d.starts_with("pipewiresrc fd=7 path=42 "));
+		assert!(d.starts_with("pipewiresrc fd=7 path=42 min-buffers=1 "));
 		assert!(d.contains("video/x-raw,format=NV12"));
 		assert!(d.ends_with("fakesink name=psink sync=false signal-handoffs=true"));
 	}
