@@ -113,6 +113,10 @@ pub enum Role {
 pub struct Identity {
 	secret: StaticSecret,
 	public: PublicKey,
+	/// The ML-DSA-87 signing identity of the post-quantum upgrade ([`crate::pq`]); `None`
+	/// for an identity rebuilt from raw bytes (no file to keep it in): its sessions are
+	/// still post-quantum confidential, just not post-quantum authenticated.
+	pq: Option<Arc<crate::pq::PqIdentity>>,
 }
 
 impl Identity {
@@ -120,7 +124,18 @@ impl Identity {
 	pub fn generate() -> Self {
 		let secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
 		let public = PublicKey::from(&secret);
-		Self { secret, public }
+		Self { secret, public, pq: Some(Arc::new(crate::pq::PqIdentity::generate())) }
+	}
+
+	/// The post-quantum signing identity, if this identity has one.
+	pub fn pq(&self) -> Option<&crate::pq::PqIdentity> {
+		self.pq.as_deref()
+	}
+
+	/// Attach a post-quantum signing identity (e.g. one kept in the app's own secret store).
+	pub fn with_pq(mut self, pq: crate::pq::PqIdentity) -> Self {
+		self.pq = Some(Arc::new(pq));
+		self
 	}
 
 	/// Answer a relay's proof-of-possession challenge: `X25519(secret, relay_pk)` folded into
@@ -146,7 +161,15 @@ impl Identity {
 	pub fn from_secret_bytes(bytes: [u8; 32]) -> Self {
 		let secret = StaticSecret::from(bytes);
 		let public = PublicKey::from(&secret);
-		Self { secret, public }
+		Self { secret, public, pq: None }
+	}
+
+	/// Where [`load_or_create`](Self::load_or_create) keeps the ML-DSA seed: next to the
+	/// X25519 secret (`identity.key` → `identity.key.mldsa`).
+	pub fn pq_path(path: &std::path::Path) -> std::path::PathBuf {
+		let mut p = path.as_os_str().to_owned();
+		p.push(".mldsa");
+		p.into()
 	}
 
 	/// Load a persisted identity from `path` (32 raw secret bytes), or generate +
@@ -156,12 +179,13 @@ impl Identity {
 	/// keep separate, independent identities.
 	pub fn load_or_create(path: impl AsRef<std::path::Path>) -> Self {
 		let path = path.as_ref();
+		let pq = crate::pq::PqIdentity::load_or_create(&Self::pq_path(path));
 		if let Ok(bytes) = std::fs::read(path) {
 			if let Ok(b) = <[u8; 32]>::try_from(bytes.as_slice()) {
-				return Self::from_secret_bytes(b);
+				return Self::from_secret_bytes(b).with_pq(pq);
 			}
 		}
-		let id = Self::generate();
+		let id = Self::from_secret_bytes(Self::generate().secret_bytes()).with_pq(pq);
 		if let Some(parent) = path.parent() {
 			let _ = std::fs::create_dir_all(parent);
 		}
@@ -431,6 +455,11 @@ struct SessionCrypto {
 	binding: [u8; 32],
 	/// Derived with the ephemeral DH (v3 key)?
 	forward_secret: bool,
+	/// The data key itself, kept only to derive the post-quantum key from it
+	/// ([`Session::upgrade_pq`]).
+	key: [u8; 32],
+	/// Upgraded with ML-KEM-1024 ([`crate::pq`])?
+	pq: bool,
 	/// Anti-replay state for the *receive* direction.
 	recv_window: Mutex<ReplayWindow>,
 }
@@ -443,6 +472,10 @@ pub struct Session(Arc<SessionCrypto>);
 
 impl Session {
 	fn from_key(key: Key, role: Role, forward_secret: bool) -> Self {
+		Self::from_key_pq(key, role, forward_secret, false)
+	}
+
+	fn from_key_pq(key: Key, role: Role, forward_secret: bool, pq: bool) -> Self {
 		let mut h = Sha256::new();
 		h.update(b"pulsar-channel-binding-v1");
 		h.update(key.as_slice());
@@ -455,6 +488,8 @@ impl Session {
 			role,
 			binding,
 			forward_secret,
+			key: key.into(),
+			pq,
 			recv_window: Mutex::new(ReplayWindow::default()),
 		}))
 	}
@@ -468,6 +503,23 @@ impl Session {
 	/// Whether the key includes the ephemeral DH (forward secrecy).
 	pub fn is_forward_secret(&self) -> bool {
 		self.0.forward_secret
+	}
+
+	/// Whether the key was upgraded with ML-KEM-1024 (post-quantum).
+	pub fn is_pq(&self) -> bool {
+		self.0.pq
+	}
+
+	/// The hybrid post-quantum session: a key derived from this (classical) key, the
+	/// ML-KEM shared secret and the upgrade transcript. Same role, fresh replay window.
+	pub fn upgrade_pq(&self, shared: &[u8; 32], transcript: &[u8; 32]) -> Session {
+		let mut h = Sha256::new();
+		h.update(b"pulsar-session-key-pq-v1");
+		h.update(self.0.key);
+		h.update(shared);
+		h.update(transcript);
+		let key: [u8; 32] = h.finalize().into();
+		Session::from_key_pq(Key::from(key), self.0.role, self.0.forward_secret, true)
 	}
 
 	fn nonce(dir: u8, seq: u64) -> Nonce {

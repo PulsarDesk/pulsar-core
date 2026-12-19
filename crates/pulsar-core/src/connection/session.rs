@@ -138,6 +138,25 @@ impl Session {
 			.is_some_and(|s| s.crypto.is_forward_secret())
 	}
 
+	/// Whether this session completed the post-quantum upgrade (hybrid X25519 + ML-KEM-1024
+	/// key, see `crate::pq`). `false` with a peer running an older Pulsar: warn the user.
+	pub async fn is_pq(&self) -> bool {
+		self.node
+			.inner
+			.lock()
+			.await
+			.sessions
+			.get(&self.id)
+			.is_some_and(|s| s.pq.done && s.crypto.is_pq())
+	}
+
+	/// Hash of the peer's verified ML-DSA-87 identity key (`crate::pq::key_hash`), for the
+	/// app to pin next to the X25519 key. `None` before / without the upgrade, or when the
+	/// peer has no post-quantum identity.
+	pub async fn peer_pq_key(&self) -> Option<[u8; 32]> {
+		self.node.inner.lock().await.sessions.get(&self.id).and_then(|s| s.pq.peer_key)
+	}
+
 	/// Whether the peer advertised the PAKE session-auth handshake (`CAP_PAKE`).
 	pub async fn peer_supports_pake(&self) -> bool {
 		self.node
@@ -189,7 +208,7 @@ impl SessionSender {
 }
 
 /// Shared seal+route body for [`Session::send`] / [`SessionSender::send`].
-async fn send_payload(node: &Arc<Node>, id: SessionId, payload: &[u8]) -> Result<(), ConnError> {
+pub(super) async fn send_payload(node: &Arc<Node>, id: SessionId, payload: &[u8]) -> Result<(), ConnError> {
 	// Hold node.inner ONLY to snapshot what we need: clone the (Arc-backed) crypto
 	// handle, read+bump the send seq, and grab the route. The ChaCha20-Poly1305 seal
 	// then runs AFTER the lock is released so a concurrent recv_loop isn't blocked

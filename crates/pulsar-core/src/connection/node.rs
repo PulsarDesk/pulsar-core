@@ -748,7 +748,7 @@ impl Node {
 			};
 			(transport, cap)
 		};
-		Ok(Session {
+		let s = Session {
 			id: session,
 			peer: target,
 			transport,
@@ -756,7 +756,10 @@ impl Node {
 			data_rx,
 			rate_cap_kbps,
 			pake_client: None,
-		})
+		};
+		// On failure the dropped `Session` cleans the state up.
+		self.pq_client(session).await?;
+		Ok(s)
 	}
 
 	/// Connect directly to a known peer address WITHOUT a relay (typed IP path).
@@ -874,7 +877,7 @@ impl Node {
 		self.establish_transport_direct(session, peer_addr).await;
 		// From here the returned `Session`'s Drop owns the state cleanup.
 		guard.armed = false;
-		Ok(Session {
+		let s = Session {
 			id: session,
 			peer: DeviceId(0), // no relay id on a direct connect; UI shows the addr
 			transport: Transport::Direct,
@@ -882,7 +885,73 @@ impl Node {
 			data_rx,
 			rate_cap_kbps: 0, // direct/typed-IP path: no relay, no cap
 			pake_client: None,
-		})
+		};
+		self.pq_client(session).await?;
+		Ok(s)
+	}
+
+	/// The client side of the post-quantum upgrade (`crate::pq`), run before `connect*`
+	/// returns, so nothing (password, PAKE, media) is ever sent under the classical key
+	/// alone. Skipped for a peer that doesn't advertise [`CAP_PQ`] (an older Pulsar: the
+	/// apps warn about it, see `Session::is_pq`). Each step is repeated until answered:
+	/// session payloads are plain datagrams.
+	async fn pq_client(self: &Arc<Self>, session: SessionId) -> Result<(), ConnError> {
+		use crate::pq::{chunks, ClientPq, KIND_ANSWER, KIND_DONE, KIND_FINISH, KIND_OFFER};
+		const STEP: Duration = Duration::from_millis(400);
+		const LIMIT: Duration = Duration::from_secs(8);
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		let binding = {
+			let mut g = self.inner.lock().await;
+			let s = g.sessions.get_mut(&session).ok_or(ConnError::P2pFailed)?;
+			if s.peer_caps & CAP_PQ == 0 {
+				return Ok(());
+			}
+			s.pq.client_tx = Some(tx);
+			s.crypto.binding()
+		};
+		// Send `msg` until `want` arrives (or the limit passes).
+		async fn exchange(
+			node: &Arc<Node>,
+			session: SessionId,
+			msg: &[Vec<u8>],
+			want: u8,
+			rx: &mut mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
+		) -> Result<Vec<u8>, ConnError> {
+			let deadline = tokio::time::Instant::now() + LIMIT;
+			while tokio::time::Instant::now() < deadline {
+				for c in msg {
+					super::session::send_payload(node, session, c).await?;
+				}
+				let until = (tokio::time::Instant::now() + STEP).min(deadline);
+				while let Ok(Some((kind, m))) = tokio::time::timeout_at(until, rx.recv()).await {
+					if kind == want {
+						return Ok(m);
+					}
+				}
+			}
+			Err(ConnError::PqFailed)
+		}
+		let c = ClientPq::new();
+		let answer = exchange(self, session, &chunks(KIND_OFFER, &c.offer()), KIND_ANSWER, &mut rx).await?;
+		let (shared, transcript, host_key, finish) =
+			c.on_answer(&binding, &answer, self.identity.pq()).map_err(|e| {
+				tracing::warn!(?e, "pq: host answer refused");
+				ConnError::PqFailed
+			})?;
+		{
+			// Switch to the hybrid key; FINISH below is the first thing sealed with it.
+			let mut g = self.inner.lock().await;
+			let s = g.sessions.get_mut(&session).ok_or(ConnError::P2pFailed)?;
+			s.crypto = s.crypto.upgrade_pq(&shared, &transcript);
+			s.pq.peer_key = host_key;
+		}
+		exchange(self, session, &chunks(KIND_FINISH, &finish), KIND_DONE, &mut rx).await?;
+		let mut g = self.inner.lock().await;
+		let s = g.sessions.get_mut(&session).ok_or(ConnError::P2pFailed)?;
+		s.pq.done = true;
+		s.pq.client_tx = None;
+		tracing::info!(host_signed = host_key.is_some(), "pq: session upgraded (ML-KEM-1024 + ML-DSA-87)");
+		Ok(())
 	}
 
 	/// Await the next inbound (accepted) connection.

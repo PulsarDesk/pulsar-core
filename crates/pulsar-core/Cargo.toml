@@ -30,6 +30,9 @@ sha2.workspace = true
 # PAKE session auth (service/pake.rs): the one-time / connect password is proven with
 # SPAKE2 and never travels, not even inside the encrypted session. hmac = key confirmation.
 spake2 = { version = "0.4", features = ["getrandom"] }
+# Post-quantum session upgrade (pq.rs): formally verified ML-KEM-1024 / ML-DSA-87 (Cryspen libcrux).
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["std", "mlkem1024"] }
+libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["std", "mldsa87"] }
 hmac = "0.13"
 # Host 2FA (TOTP, RFC 6238) — HMAC-SHA1 is what authenticator apps compute.
 sha1 = "0.11"

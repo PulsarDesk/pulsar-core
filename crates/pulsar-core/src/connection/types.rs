@@ -43,6 +43,27 @@ pub(super) struct SessionState {
 	pub(super) stamps: Arc<super::path::LinkStamps>,
 	/// The mid-session path watchdog's state (see path.rs).
 	pub(super) watch: super::path::PathWatch,
+	/// The post-quantum upgrade of this session (see `crate::pq`).
+	pub(super) pq: PqState,
+}
+
+/// Per-session state of the post-quantum upgrade (`crate::pq`).
+#[derive(Default)]
+pub(super) struct PqState {
+	/// The other key `deliver` tries when the current one fails: the host's pending hybrid
+	/// key until the client's FINISH arrives under it (`promote_alt`).
+	pub(super) alt: Option<Crypto>,
+	/// `alt` is the pending hybrid key: the first packet it opens makes it current.
+	pub(super) promote_alt: bool,
+	pub(super) reasm: crate::pq::Reassembler,
+	/// Host side: the answered offer (a repeated OFFER gets the same ANSWER).
+	pub(super) host: Option<crate::pq::HostPq>,
+	/// Client side: where `deliver` hands the host's ANSWER / DONE to `Node::pq_client`.
+	pub(super) client_tx: Option<mpsc::UnboundedSender<(u8, Vec<u8>)>>,
+	/// Hash of the peer's ML-DSA-87 key, once its signature verified (`crate::pq::key_hash`).
+	pub(super) peer_key: Option<[u8; 32]>,
+	/// The upgrade completed (client got DONE / host verified FINISH).
+	pub(super) done: bool,
 }
 
 #[derive(Default)]

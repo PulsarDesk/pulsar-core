@@ -21,6 +21,11 @@ async fn assert_secure(c: &Session, h: &Session) {
 		"host side must be forward secret"
 	);
 	assert!(c.peer_supports_pake().await && h.peer_supports_pake().await);
+	// The post-quantum upgrade (hybrid X25519 + ML-KEM-1024, ML-DSA-87 signed) ran on
+	// both ends before `connect` returned, and each side verified the other's identity.
+	assert!(c.is_pq().await, "client side must be post-quantum");
+	assert!(h.is_pq().await, "host side must be post-quantum");
+	assert!(c.peer_pq_key().await.is_some() && h.peer_pq_key().await.is_some());
 }
 
 /// Host task: accept only the connect password "sezam" (via PAKE).

@@ -279,6 +279,7 @@ impl Node {
 						has_relay: true,
 						stamps: super::path::LinkStamps::new(),
 						watch: Default::default(),
+						pq: Default::default(),
 					},
 				);
 				// Stash the relay's per-session cap (kbit/s, 0 = uncapped) so `connect` can copy
@@ -500,6 +501,7 @@ impl Node {
 					has_relay: true,
 					stamps: super::path::LinkStamps::new(),
 					watch: Default::default(),
+					pq: Default::default(),
 				},
 			);
 		}
@@ -798,6 +800,7 @@ impl Node {
 				has_relay: false,
 				stamps: super::path::LinkStamps::new(),
 				watch: Default::default(),
+				pq: Default::default(),
 			},
 		);
 		drop(g);
@@ -881,6 +884,7 @@ impl Node {
 					has_relay: false,
 					stamps: super::path::LinkStamps::new(),
 					watch: Default::default(),
+					pq: Default::default(),
 				},
 			);
 		} else {
@@ -954,11 +958,12 @@ impl Node {
 		ciphertext: Vec<u8>,
 		from: Option<SocketAddr>,
 	) {
-		let (crypto, tx, stamps, from_current, may_move, may_follow) = {
+		let (crypto, alt, tx, stamps, from_current, may_move, may_follow) = {
 			let g = self.inner.lock().await;
 			match g.sessions.get(&session) {
 				Some(s) => (
 					s.crypto.clone(),
+					s.pq.alt.clone(),
 					s.data_tx.clone(),
 					s.stamps.clone(),
 					from.is_none_or(|f| f == s.peer_addr),
@@ -970,9 +975,27 @@ impl Node {
 				None => return,
 			}
 		};
-		// Decrypt in place off-lock; `buf` is truncated to the plaintext on success.
+		// Decrypt in place off-lock; `buf` is truncated to the plaintext on success. During a
+		// post-quantum upgrade a second key is live (`PqState::alt`): try it when the current
+		// one fails (the copy is made only then, so the hot path is unchanged).
+		let backup = alt.as_ref().map(|_| ciphertext.clone());
 		let mut buf = ciphertext;
-		if crypto.open_in_place(seq, &mut buf).is_ok() {
+		let mut opened = crypto.open_in_place(seq, &mut buf).is_ok();
+		if !opened {
+			if let (Some(alt), Some(b)) = (alt, backup) {
+				buf = b;
+				if alt.open_in_place(seq, &mut buf).is_ok() {
+					opened = true;
+					self.pq_opened_with_alt(session, &alt).await;
+				}
+			}
+		}
+		if opened {
+			// The post-quantum upgrade's own messages never reach the app.
+			if buf.first() == Some(&crate::pq::TAG_PQ) {
+				self.on_pq(session, buf).await;
+				return;
+			}
 			let now = std::time::Instant::now();
 			match from {
 				None => {
@@ -989,6 +1012,84 @@ impl Node {
 			if let Some(tx) = tx {
 				let _ = tx.send(buf);
 			}
+		}
+	}
+}
+
+impl Node {
+	/// A packet opened with the session's second key (`PqState::alt`): when that is the
+	/// host's pending hybrid key, the client has switched — make it current.
+	async fn pq_opened_with_alt(&self, session: SessionId, alt: &Crypto) {
+		let mut g = self.inner.lock().await;
+		if let Some(s) = g.sessions.get_mut(&session) {
+			if s.pq.promote_alt && alt.is_pq() && s.pq.alt.is_some() {
+				let old = std::mem::replace(&mut s.crypto, alt.clone());
+				s.pq.alt = Some(old);
+				s.pq.promote_alt = false;
+			}
+		}
+	}
+
+	/// One post-quantum upgrade payload (`crate::pq`). Host: OFFER → ANSWER, FINISH → DONE.
+	/// Client: ANSWER / DONE go to the waiting `pq_client`.
+	pub(super) async fn on_pq(self: &Arc<Self>, session: SessionId, payload: Vec<u8>) {
+		use crate::pq::{chunks, HostPq, KIND_ANSWER, KIND_DONE, KIND_FINISH, KIND_OFFER};
+		let reply: Vec<Vec<u8>> = {
+			let mut g = self.inner.lock().await;
+			let Some(s) = g.sessions.get_mut(&session) else { return };
+			let Some((kind, msg)) = s.pq.reasm.push(&payload) else { return };
+			match kind {
+				// Host side (we never offer: an OFFER while we wait as the client is bogus).
+				KIND_OFFER if s.pq.client_tx.is_none() => {
+					if s.pq.host.is_none() {
+						// The classical key's binding ties the upgrade to this session.
+						match HostPq::on_offer(&s.crypto.binding(), &msg, self.identity.pq()) {
+							Ok(h) => {
+								s.pq.alt = Some(s.crypto.upgrade_pq(&h.shared, &h.transcript));
+								s.pq.promote_alt = true;
+								s.pq.host = Some(h);
+							}
+							Err(e) => {
+								tracing::warn!(?e, "pq: bad offer");
+								return;
+							}
+						}
+					}
+					s.pq.host.as_ref().map(|h| chunks(KIND_ANSWER, &h.answer)).unwrap_or_default()
+				}
+				// Only under the hybrid key (it was promoted when this packet opened with it).
+				KIND_FINISH if s.crypto.is_pq() => {
+					let Some(h) = s.pq.host.as_ref() else { return };
+					if !s.pq.done {
+						match h.on_finish(&msg) {
+							Ok(k) => {
+								s.pq.peer_key = k;
+								s.pq.done = true;
+								s.pq.alt = None;
+								tracing::info!(peer_signed = k.is_some(), "pq: session upgraded (ML-KEM-1024 + ML-DSA-87)");
+							}
+							Err(e) => {
+								// A forged client: end the session (its Drop on our side is the
+								// app's; removing the state makes every send / receive fail).
+								tracing::warn!(?e, "pq: client signature refused; closing the session");
+								g.sessions.remove(&session);
+								return;
+							}
+						}
+					}
+					chunks(KIND_DONE, &[])
+				}
+				KIND_ANSWER | KIND_DONE => {
+					if let Some(tx) = &s.pq.client_tx {
+						let _ = tx.send((kind, msg));
+					}
+					return;
+				}
+				_ => return,
+			}
+		};
+		for c in reply {
+			let _ = super::session::send_payload(self, session, &c).await;
 		}
 	}
 }

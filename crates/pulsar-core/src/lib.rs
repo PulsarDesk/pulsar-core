@@ -27,6 +27,7 @@ pub mod netwatch;
 #[cfg(target_os = "macos")]
 pub mod overlay_macos;
 pub mod pipeline;
+pub mod pq;
 pub mod service;
 pub mod totp;
 pub mod wake;

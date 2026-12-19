@@ -94,6 +94,10 @@ pub enum ConnError {
 	/// The session ended (or its state was already gone) mid-operation.
 	#[error("session closed")]
 	SessionClosed,
+	/// The peer advertised the post-quantum upgrade but it failed (no answer, or a bad
+	/// signature / message): refused instead of silently falling back to a classical key.
+	#[error("post-quantum key exchange failed")]
+	PqFailed,
 	#[error(transparent)]
 	Io(#[from] std::io::Error),
 }
@@ -138,7 +142,12 @@ const HS_EXT_V1: u8 = 0x01;
 /// Full v1 blob: pubkey(32) || salt(32) || LAN(6) || ver(1) || caps(1) || eph(32).
 const HS_BLOB_LEN: usize = 104;
 /// Capabilities this build advertises in its handshakes.
-pub(crate) const OUR_CAPS: u8 = CAP_PAKE | CAP_TOTP;
+pub(crate) const OUR_CAPS: u8 = CAP_PAKE | CAP_TOTP | CAP_PQ;
+
+/// Handshake capability bit: the peer runs the post-quantum session upgrade (`crate::pq`:
+/// ML-KEM-1024 + ML-DSA-87) right after the classical handshake. Opaque to the relay (it
+/// rides the caps byte old peers ignore), so it needs no protocol bump.
+pub const CAP_PQ: u8 = 0b0000_0100;
 
 /// Handshake-blob extension carrying the EXTRA LAN candidates (after the v1 extension):
 /// `ver(1) || n(1) || n × (v4 ip(4) || port(2))`. Old peers stop reading at the v1
