@@ -47,8 +47,11 @@ changes under it.
 <td width="50%" valign="top">
 
 ### 🔒 Encryption
-**End-to-end, always on.** A password-authenticated key exchange (PAKE) with forward secrecy, so the relay only
-ever forwards data it can't read. Two-factor (TOTP) codes for access control.
+**End-to-end, always on, quantum-safe.** Every session is upgraded right after the X25519 handshake to a hybrid
+X25519 + ML-KEM-1024 key (FIPS 203), signed by each device's ML-DSA-87 identity (FIPS 204) and sealed with
+ChaCha20-Poly1305. Clients pin the host's identity and refuse a changed one or a downgrade; the password check
+(PAKE, forward secrecy) runs inside that channel, so the relay only ever forwards data it can't read. Built on
+Cryspen's formally verified libcrux (`crates/pulsar-core/src/pq.rs`). Two-factor (TOTP) codes for access control.
 
 </td>
 </tr>
