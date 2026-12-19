@@ -57,6 +57,22 @@ pub fn find_render_device_by_name(needle: &str) -> Result<Option<SinkDevice>, St
 	}
 }
 
+/// Every **active render endpoint** whose friendly name / adapter name / description
+/// contains `needle` (case-insensitive), e.g. all virtual DualSense speakers.
+///
+/// On non-Windows this always returns an empty list.
+pub fn find_render_devices_by_name(needle: &str) -> Result<Vec<SinkDevice>, String> {
+	#[cfg(windows)]
+	{
+		imp::find_render_devices_by_name(needle)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = needle;
+		Ok(Vec::new())
+	}
+}
+
 /// The device-id of the **current default render endpoint** (the `eConsole` role —
 /// what loopback captures by default). `Ok(None)` if there is no default device.
 ///
@@ -719,6 +735,35 @@ mod imp {
 		let s = pwstr.to_string().map_err(|e| format!("GetId utf16: {e}"))?;
 		CoTaskMemFree(Some(pwstr.0 as *const c_void));
 		Ok(s)
+	}
+
+	pub(super) fn find_render_devices_by_name(
+		needle: &str,
+	) -> Result<Vec<super::SinkDevice>, String> {
+		let needle_lc = needle.to_lowercase();
+		let mut out = Vec::new();
+		unsafe {
+			let enumerator = device_enumerator()?;
+			let collection = enumerator
+				.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+				.map_err(|e| format!("EnumAudioEndpoints: {e}"))?;
+			let count = collection
+				.GetCount()
+				.map_err(|e| format!("GetCount: {e}"))?;
+			for i in 0..count {
+				let Ok(device) = collection.Item(i) else {
+					continue;
+				};
+				let Some(name) = device_matches(&device, &needle_lc) else {
+					continue;
+				};
+				out.push(super::SinkDevice {
+					id: device_id_string(&device)?,
+					friendly_name: name,
+				});
+			}
+		}
+		Ok(out)
 	}
 
 	pub(super) fn find_render_device_by_name(

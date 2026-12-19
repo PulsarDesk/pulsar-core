@@ -104,7 +104,8 @@ pub use settings::{
 	OPUS_PAYLOAD_TYPE, SAMPLE_RATE,
 };
 pub use sink::{
-	default_render_device_id, find_render_device_by_name, restore_stale_redirect,
+	default_render_device_id, find_render_device_by_name, find_render_devices_by_name,
+	restore_stale_redirect,
 	set_default_render_device, set_render_device_format, SinkDevice, SinkRedirectGuard,
 };
 // Linux/macOS host-silent: `arm()` redirects program audio to a sinkless device and
