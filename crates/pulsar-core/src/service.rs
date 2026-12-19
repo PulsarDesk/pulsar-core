@@ -29,7 +29,7 @@ pub use auth::{
 pub use client::{
 	decode_data, decode_game_art, decode_windows, is_bye, is_pong, pair_exchange, query_stream_caps, query_windows, request_game_art,
 	request_games, request_launch, request_stream, run_probe, send_bye, send_bye_via, send_data, send_data_via, send_game_art_request, send_input,
-	send_input_via, send_keepalive, send_query_windows, PAIR_WAIT,
+	send_input_held, send_input_held_via, send_input_via, send_keepalive, send_query_windows, PAIR_WAIT,
 };
 pub use host::{serve, serve_with, DataHandlers};
 pub use pake::{norm_otp, Credential};
@@ -62,6 +62,12 @@ enum Msg {
 	StartStream(StreamReq),
 	/// Client → host control event (sent at the input rate).
 	Input(InputEvent),
+	/// Client → host, a few times a second: the keys and mouse buttons the client holds down
+	/// right now ([`crate::input::held`]). Input events are single datagrams, so a lost key-up
+	/// (a Wi-Fi stall, a full queue) left that key pressed on the host until it was pressed
+	/// again; the host lets go of what it holds but this list no longer has. Old hosts don't
+	/// know the variant and drop it (`dec` → `None`).
+	InputHeld { keys: Vec<u32>, buttons: Vec<u8> },
 	/// Bidirectional side-channel data (clipboard / chat / file / audio).
 	Data(DataMsg),
 	/// Client → host liveness keepalive (so the host can detect a dead client over

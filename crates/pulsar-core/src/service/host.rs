@@ -201,6 +201,9 @@ pub async fn serve_with(
 	// The last bandwidth probe this session asked for: one at a time, at most one per
 	// PROBE_COOLDOWN (each costs up to a few MB of padding on the client's own path).
 	let mut last_probe: Option<tokio::time::Instant> = None;
+	// What this session's input holds down on the host, for the client's `InputHeld` snapshots
+	// (a lost key-up would otherwise leave the key pressed — `input::held`).
+	let mut held = crate::input::held::HostHeld::new();
 	loop {
 		// A dead client over UDP never closes the channel, so bound the wait: no
 		// message (not even a keepalive) within `PEER_TIMEOUT` means it's gone.
@@ -306,7 +309,20 @@ pub async fn serve_with(
 				let _ = session.send(&enc(&Msg::Ok)).await;
 			}
 			// Input events are high-rate and fire-and-forget (no reply).
-			Some(Msg::Input(ev)) => on_input(ev),
+			Some(Msg::Input(ev)) => {
+				held.observe(&ev, std::time::Instant::now());
+				on_input(ev)
+			}
+			// The client's held keys / buttons: let go of what it no longer holds (its up was lost).
+			Some(Msg::InputHeld { keys, buttons }) => {
+				let ups = held.stale(&keys, &buttons, std::time::Instant::now());
+				if !ups.is_empty() {
+					tracing::info!(?ups, "input: released keys / buttons the client no longer holds (lost up)");
+				}
+				for ev in ups {
+					on_input(ev);
+				}
+			}
 			Some(Msg::Data(d)) => match d {
 				DataMsg::Clipboard(s) => (data.on_clipboard)(s),
 				DataMsg::Chat(s) => (data.on_chat)(s),

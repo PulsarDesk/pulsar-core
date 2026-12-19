@@ -257,3 +257,59 @@ async fn two_gamepad_slots_reach_host_with_distinct_slots() {
 	// The slots must be distinct (0 ≠ 1).
 	assert_ne!(slot0.0, slot1.0, "slots must differ");
 }
+
+/// A key-up lost on the way (Ctrl here) would leave the key down on the host: the client's held
+/// snapshot (`send_input_held`) makes the host release it — and only it, not a key still listed.
+#[tokio::test]
+async fn held_snapshot_releases_a_key_whose_up_was_lost() {
+	use pulsar_core::input::held::HOST_RELEASE_GUARD;
+	use pulsar_core::service::send_input_held;
+
+	let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let relay_addr: SocketAddr = relay.local_addr().unwrap();
+	tokio::spawn(relay.run());
+	let host = Node::bind(LOCAL.parse().unwrap(), relay_addr, NetworkMode::Auto).await.unwrap();
+	let client = Node::bind(LOCAL.parse().unwrap(), relay_addr, NetworkMode::Auto).await.unwrap();
+	host.register().await.unwrap();
+	client.register().await.unwrap();
+	let host_id = host.self_id().await.unwrap();
+
+	let received: Arc<Mutex<Vec<InputEvent>>> = Arc::new(Mutex::new(Vec::new()));
+	{
+		let host = host.clone();
+		let received = received.clone();
+		tokio::spawn(async move {
+			if let Some(session) = host.next_incoming().await {
+				serve(session, Vec::new, |_id| {}, |_req, _addr| {}, move |ev| {
+					received.lock().unwrap().push(ev);
+				})
+				.await;
+			}
+		});
+	}
+
+	let mut sess = client.connect(host_id).await.unwrap();
+	send_input(&mut sess, &InputEvent::Key { code: 29, down: true }).await.unwrap(); // Ctrl
+	send_input(&mut sess, &InputEvent::Key { code: 42, down: true }).await.unwrap(); // Shift
+	// Ctrl's up is "lost": never sent. After the guard the client's snapshot lists Shift only.
+	tokio::time::sleep(HOST_RELEASE_GUARD + Duration::from_millis(50)).await;
+	send_input_held(&mut sess, vec![42], vec![]).await.unwrap();
+
+	let got = timeout(Duration::from_secs(2), async {
+		loop {
+			let v = received.lock().unwrap().clone();
+			if v.len() >= 3 {
+				return v;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("host should release the stale Ctrl within 2 s");
+	assert_eq!(got[2], InputEvent::Key { code: 29, down: false });
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	assert!(
+		!received.lock().unwrap().contains(&InputEvent::Key { code: 42, down: false }),
+		"a key the snapshot still lists must stay down"
+	);
+}

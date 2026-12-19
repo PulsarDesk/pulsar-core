@@ -192,6 +192,18 @@ pub async fn send_input(session: &mut Session, event: &InputEvent) -> Result<(),
 	session.send(&enc(&Msg::Input(*event))).await
 }
 
+/// Client: tell the host which keys / mouse buttons are down right now (see `Msg::InputHeld`
+/// and [`crate::input::held::HeldInput::snapshot`]). Send it periodically while input goes
+/// out: the host releases anything it still holds that is not listed.
+pub async fn send_input_held(session: &mut Session, keys: Vec<u32>, buttons: Vec<u8>) -> Result<(), ConnError> {
+	session.send(&enc(&Msg::InputHeld { keys, buttons })).await
+}
+
+/// [`send_input_held`] via a cloned [`crate::SessionSender`].
+pub async fn send_input_held_via(sender: &crate::SessionSender, keys: Vec<u32>, buttons: Vec<u8>) -> Result<(), ConnError> {
+	sender.send(&enc(&Msg::InputHeld { keys, buttons })).await
+}
+
 /// Like [`send_input`] but via a cloned [`crate::SessionSender`], so a caller that
 /// doesn't own the session (e.g. a mobile client's input commands, separate from the
 /// read loop that owns `Session`) can forward input concurrently. `enc`/`Session::send`
