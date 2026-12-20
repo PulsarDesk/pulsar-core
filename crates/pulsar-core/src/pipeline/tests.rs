@@ -1144,3 +1144,44 @@ fn gst_conversions_pin_bt709() {
 		assert!(desc.contains("video/x-raw,format=NV12,colorimetry=bt709"), "{desc}");
 	}
 }
+
+#[test]
+fn wire_ids_round_trip() {
+	for c in [VCodec::H264, VCodec::H265, VCodec::Av1] {
+		assert_eq!(VCodec::from_wire(c.wire_id()), Some(c));
+	}
+	// Exact ids only: aliases and other spellings are the caller's call.
+	assert_eq!(VCodec::from_wire("hevc"), None);
+	assert_eq!(VCodec::from_wire("H265"), None);
+	for e in [
+		HwEncoder::Auto,
+		HwEncoder::Nvenc,
+		HwEncoder::Amf,
+		HwEncoder::Vaapi,
+		HwEncoder::Qsv,
+		HwEncoder::VideoToolbox,
+		HwEncoder::Vulkan,
+		HwEncoder::MediaFoundation,
+		HwEncoder::Rkmpp,
+		HwEncoder::Software,
+	] {
+		assert_eq!(HwEncoder::from_wire(e.wire_id()), Some(e));
+	}
+	assert_eq!(HwEncoder::from_wire("quicksync"), Some(HwEncoder::Qsv));
+	assert_eq!(HwEncoder::from_wire("mf"), Some(HwEncoder::MediaFoundation));
+	assert_eq!(HwEncoder::from_wire("NVENC"), None);
+	for m in [
+		CaptureMethod::X11grab,
+		CaptureMethod::Kmsgrab,
+		CaptureMethod::Gdigrab,
+		CaptureMethod::Ddagrab,
+		CaptureMethod::AvFoundation,
+	] {
+		assert_eq!(CaptureMethod::from_wire(m.wire_id()), Some(m));
+	}
+	assert_eq!(CaptureMethod::from_wire("dxgi"), None);
+	// The controller's parser stays lenient.
+	assert_eq!(crate::adapt::codec_from_wire(" HEVC "), VCodec::H265);
+	assert_eq!(crate::adapt::codec_from_wire("Av1"), VCodec::Av1);
+	assert_eq!(crate::adapt::codec_from_wire("vp9"), VCodec::H264);
+}
