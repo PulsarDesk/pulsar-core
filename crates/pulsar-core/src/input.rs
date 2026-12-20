@@ -52,9 +52,16 @@ pub mod keytables;
 pub mod permission;
 pub use permission::InputFailure;
 
+/// When the host tells the client its input does not reach it, and when it retries the
+/// failed injector or the preflight (per-session gate).
+pub mod notice;
+
+/// Per-controller vibration strength (off / weak / medium / strong) on the client.
+pub mod rumble_strength;
+
 pub use types::{
 	axis_to_i16, button, create_virtual_pad, create_virtual_pad_checked, create_virtual_pad_target,
-	ds4_report_fields, touch_to_delta, trigger_to_u8, vid_pid_from_sdl_guid, xinput_buttons,
+	ds4_report_fields, model_name, touch_to_delta, trigger_to_u8, vid_pid_from_sdl_guid, xinput_buttons,
 	ControllerInfo, EmulationTarget, GamepadKind, GamepadState, PadFailure, RecordingPad,
 	ResolvedTarget, RumbleReader, VirtualGamepad,
 };

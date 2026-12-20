@@ -64,6 +64,27 @@ impl InputFailure {
 			_ => Self::Other,
 		}
 	}
+
+	/// The app i18n key of this cause: the client's notice text (`host` false) or the host's
+	/// toast (`host` true).
+	pub fn notice_key(self, host: bool) -> &'static str {
+		match (self, host) {
+			(Self::UinputDenied, false) => "input.client.uinput_denied",
+			(Self::MacAccessibility, false) => "input.client.mac_accessibility",
+			(Self::WinElevatedWindow, false) => "input.client.win_elevated",
+			(Self::WinSecureDesktop, false) => "input.client.win_secure_desktop",
+			(Self::AndroidControlOff, false) => "input.client.android_control_off",
+			(Self::AndroidControlMissing, false) => "input.client.android_control_missing",
+			(Self::Other, false) => "input.client.unavailable",
+			(Self::UinputDenied, true) => "input.host.uinput_denied",
+			(Self::MacAccessibility, true) => "input.host.mac_accessibility",
+			(Self::WinElevatedWindow, true) => "input.host.win_elevated",
+			(Self::WinSecureDesktop, true) => "input.host.win_secure_desktop",
+			(Self::AndroidControlOff, true) => "input.host.android_control_off",
+			(Self::AndroidControlMissing, true) => "input.host.android_control_missing",
+			(Self::Other, true) => "input.host.unavailable",
+		}
+	}
 }
 
 /// Whether this host can inject desktop input at all (host start, session start). `None` =
