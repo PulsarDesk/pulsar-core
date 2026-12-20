@@ -76,6 +76,45 @@ pub fn rtp_seq(rtp: &[u8]) -> Option<u16> {
 	Some(u16::from_be_bytes([rtp[2], rtp[3]]))
 }
 
+/// The payload type, sequence number and payload of an RTP audio datagram (header, CSRCs,
+/// extension and padding skipped): 97 = Opus, 98 = uncompressed L16
+/// (`crate::audio::{OPUS,L16}_PAYLOAD_TYPE`). `None` for anything that is not RTP v2 or
+/// carries no payload. A padding count of 0 is taken as no padding (see [`rtp_audio_strict`]).
+pub fn rtp_audio(pkt: &[u8]) -> Option<(u8, u16, &[u8])> {
+	rtp_audio_with(pkt, false)
+}
+
+/// [`rtp_audio`], but a set padding bit with a count of 0 is malformed (RFC 3550: the count
+/// includes itself) and rejected. For a decoder that fails hard on a bad packet (Android's
+/// `c2.android.opus.decoder`: OPUS_INVALID_PACKET is a fatal codec error).
+pub fn rtp_audio_strict(pkt: &[u8]) -> Option<(u8, u16, &[u8])> {
+	rtp_audio_with(pkt, true)
+}
+
+fn rtp_audio_with(pkt: &[u8], strict: bool) -> Option<(u8, u16, &[u8])> {
+	if pkt.len() < 12 || pkt[0] >> 6 != 2 {
+		return None;
+	}
+	let pt = pkt[1] & 0x7f;
+	let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+	let mut off = 12 + (pkt[0] & 0x0f) as usize * 4;
+	if pkt[0] & 0x10 != 0 {
+		let ext = pkt.get(off + 2..off + 4)?;
+		off += 4 + u16::from_be_bytes([ext[0], ext[1]]) as usize * 4;
+	}
+	let mut end = pkt.len();
+	if pkt[0] & 0x20 != 0 {
+		// Padding: the last byte counts the padding bytes.
+		let pad = *pkt.last()?;
+		if strict && pad == 0 {
+			return None;
+		}
+		end = end.checked_sub(pad as usize)?;
+	}
+	let payload = pkt.get(off..end)?;
+	(!payload.is_empty()).then_some((pt, seq, payload))
+}
+
 /// Forward-distance from `a` to `b` in u16 sequence space (wrap-aware): how many
 /// steps forward `b` is from `a`. Values ≥ 0x8000 mean `b` is actually BEHIND `a`
 /// (an old/reordered packet).
@@ -126,6 +165,50 @@ mod tests {
 		assert!(parse(&[]).is_none());
 		assert!(parse(&[TAG_VIDEO]).is_none(), "empty RTP rejected");
 		assert!(parse(&[0x08, 1, 2, 3]).is_none(), "unknown tag rejected");
+	}
+
+	fn audio_rtp(seq: u16, payload: &[u8]) -> Vec<u8> {
+		let mut p = vec![0x80, 97, (seq >> 8) as u8, seq as u8, 0, 0, 0, 0, 0, 0, 0, 1];
+		p.extend_from_slice(payload);
+		p
+	}
+
+	#[test]
+	fn the_audio_payload_skips_the_rtp_header_csrcs_extension_and_padding() {
+		assert_eq!(rtp_audio(&audio_rtp(7, &[1, 2, 3])), Some((97, 7, &[1u8, 2, 3][..])));
+		// 1 CSRC + a 1-word extension + 2 padding bytes.
+		let mut p = vec![0xB1, 97, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1];
+		p.extend_from_slice(&[0, 0, 0, 2]); // CSRC
+		p.extend_from_slice(&[0xBE, 0xDE, 0, 1, 1, 2, 3, 4]); // extension header + 1 word
+		p.extend_from_slice(&[5, 6]); // payload
+		p.extend_from_slice(&[0, 2]); // padding (count = 2)
+		assert_eq!(rtp_audio(&p), Some((97, 9, &[5u8, 6][..])));
+		assert_eq!(rtp_audio_strict(&p), Some((97, 9, &[5u8, 6][..])));
+	}
+
+	#[test]
+	fn non_rtp_and_empty_audio_payloads_are_ignored() {
+		assert_eq!(rtp_audio(&[0x80, 97, 0]), None);
+		assert_eq!(rtp_audio(&audio_rtp(1, &[])), None);
+		let mut v1 = audio_rtp(1, &[1]);
+		v1[0] = 0x40; // RTP version 1
+		assert_eq!(rtp_audio(&v1), None);
+		assert_eq!(rtp_audio_strict(&v1), None);
+		// Pad count larger than the payload → malformed.
+		let mut big = audio_rtp(1, &[0xAA]);
+		big[0] |= 0x20;
+		big.push(200);
+		assert_eq!(rtp_audio(&big), None);
+		assert_eq!(rtp_audio_strict(&big), None);
+	}
+
+	#[test]
+	fn a_zero_padding_count_is_rejected_only_when_strict() {
+		let mut z = audio_rtp(1, &[0xAA]);
+		z[0] |= 0x20;
+		z.push(0);
+		assert_eq!(rtp_audio(&z), Some((97, 1, &[0xAAu8, 0][..])));
+		assert_eq!(rtp_audio_strict(&z), None);
 	}
 
 	#[test]
