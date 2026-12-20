@@ -66,6 +66,18 @@ pub use app_sessions::{audio_session_apps, descends_from, exe_name, parent_pids,
 mod sck_loopback;
 mod mute;
 mod settings;
+// Client side: what to ask the host for ("Auto" and a Settings pick).
+mod quality;
+pub use quality::{auto_quality, quality_for, raw_guard};
+// Client side: what a lost packet plays as, and the players' PCM helpers.
+mod conceal;
+pub use conceal::{fade, halve_f32, halve_l16, l16_to_f32, ConcealPlan, FADE_FRAMES, MAX_CONCEAL};
+// Host side: steady wall-clock blocks for a pacer thread.
+mod block_pacer;
+pub use block_pacer::BlockClock;
+// Client side: the volume curve, gain ramp and soft limiter of Pulsar's level controls.
+mod gain;
+pub use gain::{ramp_gain, soft_limit, volume_gain, LIMIT_KNEE, MAX_BOOST_VOLUME, RANGE_DB as VOLUME_RANGE_DB};
 mod sink;
 // Host-silent on Linux/macOS: the non-Windows analog of `sink`'s default-endpoint
 // redirect (a PulseAudio null sink on Linux, a virtual-output switch on macOS).

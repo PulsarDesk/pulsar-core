@@ -86,7 +86,7 @@ impl AudioRepair {
 
 	/// An audio RTP datagram arrived (the body of a `TAG_AUDIO` frame, or a plain UDP one).
 	pub fn push(&mut self, rtp: Vec<u8>, now: Instant) {
-		let Some(seq) = rtp_seq(&rtp) else { return };
+		let Some((_, seq, _)) = crate::service::media::rtp_audio(&rtp) else { return };
 		self.fec.on_packet(seq, &rtp);
 		self.place(seq, rtp, now, false);
 	}
@@ -218,10 +218,6 @@ impl AudioRepair {
 		self.next = Some(*s);
 		self.drain_in_order(now);
 	}
-}
-
-fn rtp_seq(rtp: &[u8]) -> Option<u16> {
-	(rtp.len() >= 12 && rtp[0] >> 6 == 2).then(|| u16::from_be_bytes([rtp[2], rtp[3]]))
 }
 
 #[cfg(test)]

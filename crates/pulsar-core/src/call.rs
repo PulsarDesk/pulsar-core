@@ -258,6 +258,34 @@ impl Call {
 	}
 }
 
+/// The call voice (s16le 48 kHz mono) is 96 bytes per ms.
+pub const VOICE_BYTES_PER_MS: usize = 96;
+/// More than this queued (a burst after a network stall) → drop the backlog: a call must
+/// stay live, not drift behind.
+pub const VOICE_MAX_QUEUED_MS: usize = 250;
+/// Jitter cushion of a live stream: when its queue is empty (the first frame, or frames came
+/// late and it ran dry) this much silence goes in ahead of the frame. Without it every frame
+/// played the moment it arrived, so any late one left a gap: the call stuttered on Wi-Fi.
+pub const VOICE_CUSHION_MS: usize = 60;
+
+/// What a voice player does before it queues the next live frame ([`voice_push_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoicePush {
+	/// Drop everything queued first.
+	pub flush: bool,
+	/// Silence to queue ahead of the frame, ms (0 or [`VOICE_CUSHION_MS`]).
+	pub pad_ms: usize,
+}
+
+/// The plan for a live voice frame when the player still holds `queued_bytes`: flush a
+/// backlog past [`VOICE_MAX_QUEUED_MS`], and cushion an empty queue with
+/// [`VOICE_CUSHION_MS`] of silence.
+pub fn voice_push_plan(queued_bytes: usize) -> VoicePush {
+	let flush = queued_bytes / VOICE_BYTES_PER_MS > VOICE_MAX_QUEUED_MS;
+	let empty = flush || queued_bytes == 0;
+	VoicePush { flush, pad_ms: if empty { VOICE_CUSHION_MS } else { 0 } }
+}
+
 /// Built-in ringtones (synthesized, no audio assets), as the settings name them. `none` is
 /// silent; apps add their own extra choices (a custom file, the system ringtone).
 pub const TONES: &[&str] = &["classic", "chime", "pulse", "none"];
@@ -339,6 +367,16 @@ fn ramp(s: &mut [f32], x: f32) {
 mod tests {
 	use super::*;
 	use CallSignal::*;
+
+	#[test]
+	fn a_voice_frame_flushes_a_backlog_and_cushions_an_empty_queue() {
+		let ms = VOICE_BYTES_PER_MS;
+		assert_eq!(voice_push_plan(0), VoicePush { flush: false, pad_ms: VOICE_CUSHION_MS });
+		assert_eq!(voice_push_plan(1), VoicePush { flush: false, pad_ms: 0 }, "not empty");
+		assert_eq!(voice_push_plan(40 * ms), VoicePush { flush: false, pad_ms: 0 });
+		assert_eq!(voice_push_plan(251 * ms - 1), VoicePush { flush: false, pad_ms: 0 }, "250 ms is kept");
+		assert_eq!(voice_push_plan(251 * ms), VoicePush { flush: true, pad_ms: VOICE_CUSHION_MS });
+	}
 
 	fn moved(s: Step) -> Option<Phase> {
 		s.moved.map(|(_, to)| to)
