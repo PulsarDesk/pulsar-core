@@ -10,6 +10,7 @@
 //! * [`recovery`] — RFI reach and the controller's loss-recovery flip per codec.
 //! * [`repair`] — the client's video repair loop (seq gaps → reorder / FEC waits → NACK,
 //!   re-NACK, write-off; window counters incl. goodput; FEC share; keyframe pacing).
+//! * [`codec_pick`] — the client's session codec pick (hardware-decoded first, 4:4:4 first).
 //! * [`caps`] — the automatic ceiling (`auto_cap_kbps`) and the live path's cap.
 //! * [`memory`] — the per-peer, per-path-class memory of the last clean rate.
 //! * [`pacer`] — the host's wire pacer (one token bucket for video, parity, retransmits).
@@ -19,6 +20,7 @@
 //! the apps measure, call, and actuate (`StreamReq`).
 
 pub mod caps;
+pub mod codec_pick;
 pub mod delay;
 pub mod fec_policy;
 pub mod hdr;
