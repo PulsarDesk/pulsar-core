@@ -139,6 +139,14 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   `InputFailure` wire tokens (`uinput_denied`, `mac_accessibility`, `win_elevated`,
   `win_secure_desktop`, `android_control_off`, `android_control_missing`, unknown → `unavailable`) travel as
   `DataMsg::InputUnavailable { reason }`.
+  `InputFailure::notice_key` / `PadFailure::notice_key` = the app i18n keys; **`input/notice.rs`**
+  `NoticeGate` = when a session tells the client (same cause ≤ 1/min, another at once), retries
+  a failed injector open (5 s) and reruns a failing preflight (1/min).
+  **Shared pad helpers:** `input::model_name(vid, pid)` (exact model label), `input/rumble_strength.rs`
+  (level 0–3 → motor scale `level/3`, tokens off/weak/medium/strong), `input/ds5/pacing.rs`
+  (`ChangeOrRefresh` = host `Ds5Output` on change + 500 ms refresh; `InputPacer` = client
+  `Ds5Input` 4 ms gap + 1 s keepalive), `input/ds5/report.rs` (`released`,
+  `usb_report_to_gamepad_state`, `triggers_off`, `reset_state`, `with_rumble`).
   **Touchpad pinch injection** (`DesktopInput::pinch`, `InputEvent::Pinch`, advertised by the
   desktop host as `FEAT_PINCH`): Windows = two-finger touch injection (`windows.rs`); Linux =
   a lazily created virtual uinput TOUCHPAD ("Pulsar Virtual Touchpad", `uinput.rs`) whose two

@@ -374,6 +374,49 @@ impl PadFailure {
 			_ => Self::Other,
 		}
 	}
+
+	/// The app i18n key of this cause: the client's notice text (`host` false) or the host's
+	/// toast (`host` true).
+	pub fn notice_key(self, host: bool) -> &'static str {
+		match (self, host) {
+			(Self::MacEntitlement, false) => "pad.client.mac_entitlement",
+			(Self::MacUnsupported, false) => "pad.client.mac_unsupported",
+			(Self::VigemMissing, false) => "pad.client.vigem_missing",
+			(Self::UinputDenied, false) => "pad.client.uinput_denied",
+			(Self::Other, false) => "pad.client.unavailable",
+			(Self::MacEntitlement, true) => "pad.host.mac_entitlement",
+			(Self::MacUnsupported, true) => "pad.host.mac_unsupported",
+			(Self::VigemMissing, true) => "pad.host.vigem_missing",
+			(Self::UinputDenied, true) => "pad.host.uinput_denied",
+			(Self::Other, true) => "pad.host.unavailable",
+		}
+	}
+}
+
+const SONY: u16 = 0x054C;
+const MICROSOFT: u16 = 0x045E;
+const NINTENDO: u16 = 0x057E;
+
+/// The exact controller model of a USB vendor + product id ("DualSense Edge (PS5)", "Xbox
+/// Elite Series 2"), when known. [`GamepadKind::label`] only names the family.
+pub fn model_name(vid: u16, pid: u16) -> Option<&'static str> {
+	Some(match (vid, pid) {
+		(SONY, 0x0268) => "DualShock 3 (PS3)",
+		(SONY, 0x05C4 | 0x09CC | 0x0BA0 | 0x0BA1) => "DualShock 4 (PS4)",
+		(SONY, 0x0CE6) => "DualSense (PS5)",
+		(SONY, 0x0DF2) => "DualSense Edge (PS5)",
+		(MICROSOFT, 0x028E | 0x028F | 0x0291 | 0x02A1 | 0x0719) => "Xbox 360",
+		(MICROSOFT, 0x02E3) => "Xbox Elite",
+		(MICROSOFT, 0x0B00 | 0x0B05 | 0x0B22) => "Xbox Elite Series 2",
+		(MICROSOFT, 0x0B12 | 0x0B13) => "Xbox Series X|S",
+		(MICROSOFT, 0x0B0A) => "Xbox Adaptive Controller",
+		(MICROSOFT, 0x02D1 | 0x02DD | 0x02EA | 0x02E0 | 0x02FD | 0x0B20 | 0x02FF) => "Xbox One",
+		(NINTENDO, 0x2009) => "Switch Pro Controller",
+		(NINTENDO, 0x2006) => "Joy-Con (L)",
+		(NINTENDO, 0x2007) => "Joy-Con (R)",
+		(NINTENDO, 0x200E) => "Joy-Con (L/R)",
+		_ => return None,
+	})
 }
 
 /// Create a host-side virtual pad for `kind` using `EmulationTarget::Auto` to select
@@ -501,6 +544,32 @@ mod tests {
 		guid[9] = 0x05;
 		assert_eq!(vid_pid_from_sdl_guid(guid), (0x054C, 0x05C4));
 		assert_eq!(GamepadKind::from_vid_pid(0x054C, 0x05C4), GamepadKind::Ds4);
+	}
+
+	#[test]
+	fn model_names() {
+		assert_eq!(model_name(0x054C, 0x0CE6), Some("DualSense (PS5)"));
+		assert_eq!(model_name(0x054C, 0x0DF2), Some("DualSense Edge (PS5)"));
+		assert_eq!(model_name(0x045E, 0x0B00), Some("Xbox Elite Series 2"));
+		assert_eq!(model_name(0x045E, 0x1234), None);
+	}
+
+	#[test]
+	fn pad_failure_notice_keys_are_distinct() {
+		let all = [
+			PadFailure::MacEntitlement,
+			PadFailure::MacUnsupported,
+			PadFailure::VigemMissing,
+			PadFailure::UinputDenied,
+			PadFailure::Other,
+		];
+		let mut keys: Vec<&str> = all
+			.iter()
+			.flat_map(|f| [f.notice_key(false), f.notice_key(true)])
+			.collect();
+		keys.sort();
+		keys.dedup();
+		assert_eq!(keys.len(), all.len() * 2);
 	}
 
 	#[test]

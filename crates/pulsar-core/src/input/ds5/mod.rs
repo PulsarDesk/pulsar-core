@@ -17,6 +17,7 @@ pub mod duo;
 pub mod haptics;
 pub mod headset;
 pub mod mic;
+pub mod pacing;
 pub mod pad;
 pub mod report;
 pub mod rumble;
