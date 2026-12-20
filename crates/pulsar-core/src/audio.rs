@@ -41,6 +41,9 @@ mod command;
 mod endpoint_route;
 // Jitter buffer + drift-correcting resampler for the host-silent virtual sink's loopback.
 mod jitter;
+// Host side: keep captured audio under full scale before it is encoded.
+mod limiter;
+pub use limiter::Limiter;
 // Client side: sequence order, Reed-Solomon audio parity, then loss reports for the decoder.
 mod repair;
 pub use repair::{AudioRepair, RepairStats, Repaired};

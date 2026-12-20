@@ -120,6 +120,7 @@ const NOISE_CANCEL: u8 = 1 << 3;
 const OUTPUT_PATH: u8 = 0x30;
 const HEADPHONE_VOLUME: usize = 4;
 const SPEAKER_VOLUME: usize = 5;
+const MUTE_LIGHT: usize = 8;
 const MUTE_BITS: usize = 9;
 const HEADPHONE_MUTE: u8 = 1 << 6;
 const AUDIO_CONTROL2: usize = 37;
@@ -129,6 +130,10 @@ const RIGHT_TRIGGER: std::ops::Range<usize> = 10..21;
 const LEFT_TRIGGER: std::ops::Range<usize> = 21..32;
 const PLAYER_LEDS: usize = 43;
 const LIGHTBAR: std::ops::Range<usize> = 44..47;
+/// Adaptive trigger mode "no effect".
+const TRIGGER_OFF: u8 = 0x05;
+/// Light bar colour left on the pad when the game's LEDs are released (dim blue).
+pub const NEUTRAL_LIGHTBAR: [u8; 3] = [0, 0, 0x40];
 
 /// The game's output state (SetStateData), as carried by USB 0x02 and BT 0x31.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +199,43 @@ impl SetState {
 		self.0[0] |= flag::B0_RUMBLE_EMULATION | flag::B0_USE_RUMBLE_NOT_HAPTICS;
 		self.0[RUMBLE_LEFT] = heavy;
 		self.0[RUMBLE_RIGHT] = light;
+	}
+
+	/// Release both adaptive triggers (merged: other fields are left alone).
+	pub fn release_triggers(&mut self) {
+		use flag::*;
+		let s = &mut self.0;
+		s[0] |= B0_RIGHT_TRIGGER | B0_LEFT_TRIGGER;
+		s[RIGHT_TRIGGER].fill(0);
+		s[LEFT_TRIGGER].fill(0);
+		s[RIGHT_TRIGGER.start] = TRIGGER_OFF;
+		s[LEFT_TRIGGER.start] = TRIGGER_OFF;
+	}
+
+	/// Stop both classic rumble motors (merged: other fields are left alone).
+	pub fn release_rumble(&mut self) {
+		self.0[0] |= flag::B0_RUMBLE_EMULATION;
+		self.0[RUMBLE_LEFT] = 0;
+		self.0[RUMBLE_RIGHT] = 0;
+	}
+
+	/// Put the light bar back to a neutral colour and turn the player LEDs and the mute
+	/// light off (merged: other fields are left alone).
+	pub fn release_leds(&mut self) {
+		use flag::*;
+		let s = &mut self.0;
+		s[1] |= B1_LED_COLOR | B1_PLAYER_LEDS | B1_MUTE_LIGHT;
+		s[MUTE_LIGHT] = 0;
+		s[PLAYER_LEDS] = 0;
+		s[LIGHTBAR].copy_from_slice(&NEUTRAL_LIGHTBAR);
+	}
+
+	/// Scale the classic rumble motors by `level`/3 (0 = off, 3 = unchanged).
+	pub fn scale_rumble(&mut self, level: u8) {
+		if self.rumble().is_some() {
+			self.0[RUMBLE_LEFT] = scale_motor(self.0[RUMBLE_LEFT], level);
+			self.0[RUMBLE_RIGHT] = scale_motor(self.0[RUMBLE_RIGHT], level);
+		}
 	}
 
 	/// True if the game asked for either adaptive trigger.
@@ -265,6 +307,11 @@ impl SetState {
 			s[HEADPHONE_VOLUME] = DEFAULT_HEADPHONE_VOLUME;
 		}
 	}
+}
+
+/// One motor magnitude scaled by a vibration level `0..=3` (`level`/3).
+pub fn scale_motor(v: u8, level: u8) -> u8 {
+	(v as u32 * level.min(3) as u32 / 3) as u8
 }
 
 /// Headset jack state from the pad's input report (USB 0x01 layout; a BT 0x31 report is
@@ -481,5 +528,35 @@ mod tests {
 		assert_eq!((off.0[2], off.0[3]), (0, 0));
 		assert_eq!(off.0[1] & (flag::B1_LED_COLOR | flag::B1_PLAYER_LEDS), 0);
 		assert_eq!(&off.0[43..47], &[0, 0, 0, 0]);
+	}
+
+	#[test]
+	fn releases_merge_into_a_state() {
+		let mut s = SetState::default();
+		s.0[1] = flag::B1_AUDIO_MUTE;
+		s.0[9] = 0x40;
+		s.release_triggers();
+		s.release_rumble();
+		s.release_leds();
+		assert!(s.has_triggers());
+		assert_eq!((s.0[10], s.0[21]), (TRIGGER_OFF, TRIGGER_OFF));
+		assert_eq!(s.rumble(), Some((0, 0)));
+		assert_ne!(s.0[1] & flag::B1_LED_COLOR, 0);
+		assert_eq!(&s.0[43..47], &[0, 0, 0, 0x40]);
+		assert_eq!((s.0[1] & flag::B1_AUDIO_MUTE, s.0[9]), (flag::B1_AUDIO_MUTE, 0x40), "kept");
+	}
+
+	#[test]
+	fn rumble_scales_by_level() {
+		let mut s = SetState::default();
+		s.set_rumble(255, 90);
+		s.scale_rumble(2);
+		assert_eq!(s.rumble(), Some((170, 60)));
+		s.scale_rumble(0);
+		assert_eq!(s.rumble(), Some((0, 0)));
+		let mut none = SetState::default();
+		none.0[2] = 50;
+		none.scale_rumble(0);
+		assert_eq!(none.0[2], 50, "no rumble emulation: left alone");
 	}
 }

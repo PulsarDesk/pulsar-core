@@ -26,6 +26,9 @@ pub struct ViGEmGamepad {
 	/// The XInput slot this pad was found in (`None` = not measured yet; `Some(None)` = not
 	/// found). Measured once, on demand — see [`ViGEmGamepad::xinput_slot`].
 	slot: Option<Option<u32>>,
+	/// The Xbox 360 target's rumble notification request (one per target), taken by
+	/// [`VirtualGamepad::rumble_reader`].
+	x_notify: std::sync::Mutex<Option<std::pin::Pin<Box<vigem_client::XRequestNotification>>>>,
 }
 
 impl ViGEmGamepad {
@@ -39,6 +42,7 @@ impl ViGEmGamepad {
 		resolved: ResolvedTarget,
 	) -> Result<Self, Box<dyn std::error::Error>> {
 		let client = vigem_client::Client::connect()?;
+		let mut x_notify = None;
 		let backend = match resolved {
 			ResolvedTarget::Xbox360 => {
 				let mut t = vigem_client::Xbox360Wired::new(
@@ -47,6 +51,10 @@ impl ViGEmGamepad {
 				);
 				t.plugin()?;
 				t.wait_ready()?;
+				match t.request_notification() {
+					Ok(n) => x_notify = Some(Box::pin(n)),
+					Err(e) => tracing::warn!(err = ?e, "rumble: Xbox 360 notification request failed"),
+				}
 				Backend::Xbox360(t)
 			}
 			ResolvedTarget::Ds4 => {
@@ -59,7 +67,14 @@ impl ViGEmGamepad {
 				Backend::Ds4(t)
 			}
 		};
-		Ok(Self { kind, backend, ds4_ts: 0, ds4_last: None, slot: None })
+		Ok(Self {
+			kind,
+			backend,
+			ds4_ts: 0,
+			ds4_last: None,
+			slot: None,
+			x_notify: std::sync::Mutex::new(x_notify),
+		})
 	}
 
 	/// Convenience wrapper: create an Xbox 360 target (keeps existing call sites
@@ -193,10 +208,34 @@ impl VirtualGamepad for ViGEmGamepad {
 
 	fn rumble_reader(&self) -> Option<Box<dyn RumbleReader>> {
 		match &self.backend {
-			// Only the DS4 backend forwards rumble (it has a notification path); the Xbox360
-			// target's rumble notification is behind a disabled crate feature for now.
 			Backend::Ds4(t) => Some(Box::new(Ds4Rumble { notifier: t.notifier() })),
-			Backend::Xbox360(_) => None,
+			// XInput rumble through the target's notification request (taken once).
+			Backend::Xbox360(_) => {
+				let req = self.x_notify.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+				Some(Box::new(X360Rumble { req }))
+			}
+		}
+	}
+}
+
+/// Blocking rumble reader over a ViGEm Xbox 360 notification request.
+struct X360Rumble {
+	req: std::pin::Pin<Box<vigem_client::XRequestNotification>>,
+}
+impl RumbleReader for X360Rumble {
+	fn next(&mut self) -> Option<(u8, u8)> {
+		loop {
+			// Blocks until the game sets the motors (or the LED); errors once the pad is
+			// unplugged (the request is aborted).
+			self.req.as_mut().request();
+			match self.req.as_mut().poll(true) {
+				Ok(Some(n)) => return Some((n.large_motor, n.small_motor)),
+				Ok(None) => continue,
+				Err(e) => {
+					tracing::debug!(err = ?e, "rumble: Xbox 360 notification ended");
+					return None;
+				}
+			}
 		}
 	}
 }

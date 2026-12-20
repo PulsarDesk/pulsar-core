@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use super::bt_audio::{AudioReports, OpusFrame, SpeakerOut, SPEAKER_OPUS_LEN};
 use super::haptics::{Frame, FRAME_BYTES};
 use super::report::{
-	parse_bt_input, BtInput, BtSeq, SetState, SET_STATE_USED, USB_INPUT_ID, USB_INPUT_LEN,
+	parse_bt_input, scale_motor, BtInput, BtSeq, SetState, SET_STATE_USED, USB_INPUT_ID,
+	USB_INPUT_LEN,
 };
 use super::rumble::HapticsRumble;
 use super::wire::Ds5Transport;
@@ -116,7 +117,29 @@ pub struct Pad {
 	route_dirty: Option<bool>,
 	/// The session's audio plays on the jack: keep the headphones unmuted.
 	headset_route: bool,
+	/// Silent slots in a row (all-zero haptics, no speaker audio).
+	quiet_slots: u32,
+	/// Releases to merge into the next state write ([`Pad::release`]).
+	release: Release,
+	/// Vibration strength `0..=3` (off/weak/medium/strong): the classic motors are scaled by
+	/// `level`/3.
+	rumble_level: u8,
 }
+
+/// What [`Pad::release`] still has to write. Kept apart from `pending_state` so a host state
+/// that replaces the pending one before the next write cannot drop it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Release {
+	triggers: bool,
+	rumble: bool,
+	leds: bool,
+}
+
+/// Silent slots still sent after the last audible one (the pad's actuators settle
+/// on zeros); after that silence is not written at all. A game that keeps the pad's
+/// audio endpoint open streams zeros forever, and every 0x32/0x39 report costs BT
+/// airtime shared with a Bluetooth headset on the same radio (audible crackle).
+const QUIET_SLOTS: u32 = 8;
 
 impl Pad {
 	/// Open the pad: read its feature reports (returned so the client can forward them
@@ -159,6 +182,9 @@ impl Pad {
 			headphones: false,
 			route_dirty: None,
 			headset_route: false,
+			quiet_slots: 0,
+			release: Release::default(),
+			rumble_level: 3,
 		};
 		pad.audio.mic = transport == Ds5Transport::Bt && features.mic;
 		Ok((pad, feats))
@@ -180,8 +206,9 @@ impl Pad {
 		std::mem::take(&mut self.win_max_write_us)
 	}
 
-	/// Haptics were shed: play the haptics stream as classic rumble instead (BT only;
-	/// needs the `rumble` feature). Turning it off hands the motors back to the game.
+	/// Haptics are off (shed or turned off): play the haptics stream as classic rumble
+	/// instead (any transport, fed by [`Pad::feed_rumble_fallback`]; needs the `rumble`
+	/// feature). Turning it off hands the motors back to the game.
 	pub fn set_rumble_fallback(&mut self, on: bool) {
 		if self.fallback != on {
 			self.fallback = on;
@@ -189,8 +216,62 @@ impl Pad {
 		}
 	}
 
+	/// Feed one host haptics frame to the rumble fallback (call for every host slot,
+	/// whichever way its audio is played).
+	pub fn feed_rumble_fallback(&mut self, haptics: Option<&Frame>) {
+		if self.fallback && self.features.rumble && !self.features.haptics {
+			if let Some(h) = haptics {
+				self.fb.feed(h, Instant::now());
+			}
+		}
+	}
+
+	/// Undo what the game left on the pad: `triggers` = both adaptive triggers off,
+	/// `rumble` = both motors stopped, `leds` = neutral light bar, player LEDs and mute light
+	/// off. Merged into the next state write (whatever host state is pending then).
+	pub fn release(&mut self, triggers: bool, rumble: bool, leds: bool) {
+		if !(triggers || rumble || leds) {
+			return;
+		}
+		self.release.triggers |= triggers;
+		self.release.rumble |= rumble;
+		self.release.leds |= leds;
+		if rumble {
+			self.host_rumble = (0, 0);
+			self.fb_sent = None;
+		}
+		self.pending_state.get_or_insert_with(SetState::default);
+	}
+
+	/// Vibration strength `0..=3` (off/weak/medium/strong). A change is written at once, so
+	/// "off" also stops a rumble already running.
+	pub fn set_rumble_level(&mut self, level: u8) {
+		let level = level.min(3);
+		if self.rumble_level == level {
+			return;
+		}
+		self.rumble_level = level;
+		if self.features.rumble && (self.host_rumble != (0, 0) || self.fb_sent.is_some()) {
+			let (h, l) = self.host_rumble;
+			let s = self.pending_state.get_or_insert_with(SetState::default);
+			s.0[0] |= super::report::flag::B0_RUMBLE_EMULATION;
+			s.0[2] = scale_motor(l, level);
+			s.0[3] = scale_motor(h, level);
+			// The fallback (if active) re-merges at the new level on the next poll.
+			self.fb_sent = None;
+		}
+	}
+
 	/// Change which features reach the pad (a setting changed, or auto-degrade).
+	/// Turning triggers, rumble or LEDs off also releases what the game left in force
+	/// (masking only stops new effects).
 	pub fn set_features(&mut self, f: Ds5Features) {
+		let was = self.features;
+		self.release(
+			was.triggers && !f.triggers,
+			was.rumble && !f.rumble,
+			was.leds && !f.leds,
+		);
 		let mic = self.transport == Ds5Transport::Bt && f.mic;
 		if mic != self.audio.mic {
 			self.audio.mic = mic;
@@ -234,6 +315,12 @@ impl Pad {
 	pub fn set_headset_route(&mut self, on: bool) {
 		if self.headset_route != on {
 			self.headset_route = on;
+			if on {
+				// A state write unmutes the headphones and gives them a volume
+				// (`unmute_headphones` in `poll`); a host that only sends its state on change
+				// (a PS5 host) may send none for a long time.
+				self.pending_state.get_or_insert_with(SetState::default);
+			}
 			self.audio.buffer_len = if on {
 				HEADSET_BUFFER_LEN
 			} else {
@@ -262,11 +349,6 @@ impl Pad {
 	pub fn push_headset_slot(&mut self, haptics: Option<Frame>, opus: Option<Vec<u8>>) {
 		if self.transport != Ds5Transport::Bt || !self.headset_route {
 			return;
-		}
-		if self.fallback && self.features.rumble && !self.features.haptics {
-			if let Some(h) = &haptics {
-				self.fb.feed(h, Instant::now());
-			}
 		}
 		let haptics = if self.features.haptics { haptics } else { None };
 		let speaker = opus.and_then(|v| {
@@ -315,6 +397,7 @@ impl Pad {
 			// The game set the motors itself: the fallback re-merges on the next poll.
 			self.fb_sent = None;
 		}
+		s.scale_rumble(self.rumble_level);
 		self.pending_state = Some(s);
 	}
 
@@ -322,11 +405,6 @@ impl Pad {
 	pub fn push_slot(&mut self, haptics: Option<Frame>, speaker: Option<(SpeakerOut, Vec<u8>)>) {
 		if self.transport != Ds5Transport::Bt {
 			return;
-		}
-		if self.fallback && self.features.rumble && !self.features.haptics {
-			if let Some(h) = &haptics {
-				self.fb.feed(h, Instant::now());
-			}
 		}
 		let haptics = if self.features.haptics { haptics } else { None };
 		let speaker = if self.features.speaker {
@@ -340,6 +418,15 @@ impl Pad {
 			None
 		};
 		if haptics.is_none() && speaker.is_none() {
+			return;
+		}
+		let silent = speaker.is_none() && haptics.is_none_or(|h| h.iter().all(|&b| b == 0));
+		self.quiet_slots = if silent {
+			self.quiet_slots.saturating_add(1)
+		} else {
+			0
+		};
+		if self.quiet_slots > QUIET_SLOTS {
 			return;
 		}
 		self.queue(Slot {
@@ -375,6 +462,17 @@ impl Pad {
 				.last_state
 				.is_none_or(|t| now.duration_since(t) >= STATE_MIN_GAP);
 			if ready {
+				// A release yields to what the state itself sets (the feature is on again).
+				let rel = std::mem::take(&mut self.release);
+				if rel.triggers && !s.has_triggers() {
+					s.release_triggers();
+				}
+				if rel.rumble && s.rumble().is_none() {
+					s.release_rumble();
+				}
+				if rel.leds && s.0[1] & super::report::flag::B1_LED_COLOR == 0 {
+					s.release_leds();
+				}
 				self.pending_state = None;
 				self.last_state = Some(now);
 				match self.transport {
@@ -407,11 +505,17 @@ impl Pad {
 		if !active && self.fb_sent.is_none() {
 			return;
 		}
+		// Rumble turned off: the motors stop, the game's last level is not re-applied.
+		let host = if self.features.rumble {
+			self.host_rumble
+		} else {
+			(0, 0)
+		};
 		let want = if active {
 			let (h, l) = self.fb.level(now);
-			(h.max(self.host_rumble.0), l.max(self.host_rumble.1))
+			(h.max(host.0), l.max(host.1))
 		} else {
-			self.host_rumble
+			host
 		};
 		if self.fb_sent == Some(want) {
 			return;
@@ -424,14 +528,15 @@ impl Pad {
 			return;
 		}
 		let s = self.pending_state.get_or_insert_with(SetState::default);
+		let lvl = self.rumble_level;
 		if active {
-			s.set_rumble(want.0, want.1);
+			s.set_rumble(scale_motor(want.0, lvl), scale_motor(want.1, lvl));
 			self.fb_sent = Some(want);
 		} else {
 			// Back to the game's rumble (and its HD haptics selection).
 			s.0[0] |= super::report::flag::B0_RUMBLE_EMULATION;
-			s.0[2] = want.1;
-			s.0[3] = want.0;
+			s.0[2] = scale_motor(want.1, lvl);
+			s.0[3] = scale_motor(want.0, lvl);
 			self.fb_sent = None;
 		}
 		self.fb_at = Some(now);
@@ -681,6 +786,19 @@ mod tests {
 	}
 
 	#[test]
+	fn endless_silence_is_not_written_to_the_pad() {
+		let mut io = Mock::default();
+		let mut pad = bt_pad(&mut io);
+		pad.set_jitter_buffer(1, 1000);
+		for _ in 0..100 {
+			pad.push_slot(Some([0; FRAME_BYTES]), None);
+		}
+		assert_eq!(pad.fifo.len(), QUIET_SLOTS as usize, "only the settle tail");
+		pad.push_slot(Some([5; FRAME_BYTES]), None);
+		assert_eq!(pad.fifo.len(), QUIET_SLOTS as usize + 1, "haptics resume at once");
+	}
+
+	#[test]
 	fn haptics_only_when_a_slot_has_no_speaker_and_overflow_drops_oldest() {
 		let mut io = Mock::default();
 		let mut pad = bt_pad(&mut io);
@@ -796,6 +914,7 @@ mod tests {
 		for (i, b) in loud.iter_mut().enumerate() {
 			*b = if i % 2 == 0 { 120 } else { 0 };
 		}
+		pad.feed_rumble_fallback(Some(&loud));
 		pad.push_slot(Some(loud), None);
 		pad.poll(Instant::now(), &mut io);
 		let st: Vec<_> = io.writes.iter().filter(|w| w[0] == 0x31).collect();
@@ -819,5 +938,114 @@ mod tests {
 		assert!(io.writes.is_empty(), "nothing more to send");
 		assert!(pad.take_window_max_write_us() < 1_000_000);
 		assert_eq!(pad.take_window_max_write_us(), 0);
+	}
+
+	fn loud_frame() -> [u8; FRAME_BYTES] {
+		let mut loud = [0u8; FRAME_BYTES];
+		for (i, b) in loud.iter_mut().enumerate() {
+			*b = if i % 2 == 0 { 120 } else { 0 };
+		}
+		loud
+	}
+
+	#[test]
+	fn usb_pads_get_the_rumble_fallback_too() {
+		let mut io = Mock::default();
+		let (mut pad, _) = Pad::open(&mut io, Ds5Transport::Usb, Ds5Features::all()).unwrap();
+		pad.set_features(Ds5Features {
+			haptics: false,
+			..Ds5Features::all()
+		});
+		pad.set_rumble_fallback(true);
+		pad.feed_rumble_fallback(Some(&loud_frame()));
+		pad.poll(Instant::now(), &mut io);
+		let w = io.writes.iter().find(|w| w[0] == 0x02).expect("state write");
+		assert_eq!(w[1] & 0x03, 0x03);
+		assert!(w[1 + 3] > 200, "heavy motor driven");
+	}
+
+	#[test]
+	fn a_release_survives_a_host_state_that_replaces_the_pending_one() {
+		let mut io = Mock::default();
+		let (mut pad, _) = Pad::open(&mut io, Ds5Transport::Usb, Ds5Features::all()).unwrap();
+		let t0 = Instant::now();
+		let mut s = SetState::default();
+		s.set_rumble(200, 200);
+		s.0[0] |= report::flag::B0_RIGHT_TRIGGER;
+		s.0[10] = 0x21;
+		pad.set_output(s);
+		pad.poll(t0, &mut io);
+		// Triggers and rumble turned off live; a host state (LEDs only) lands before the
+		// next write.
+		pad.set_features(Ds5Features {
+			triggers: false,
+			rumble: false,
+			..Ds5Features::all()
+		});
+		let mut led = SetState::default();
+		led.0[1] = report::flag::B1_LED_COLOR;
+		led.0[44] = 255;
+		pad.set_output(led);
+		io.writes.clear();
+		pad.poll(t0 + Duration::from_millis(5), &mut io);
+		let w = &io.writes[0];
+		assert_eq!(w[1] & 0x0C, 0x0C, "both triggers written");
+		assert_eq!((w[1 + 10], w[1 + 21]), (0x05, 0x05), "trigger effect off");
+		assert_eq!(w[1] & 0x01, 0x01, "rumble written");
+		assert_eq!((w[1 + 2], w[1 + 3]), (0, 0), "motors stopped");
+		assert_eq!(w[1 + 44], 255, "the host's light bar kept");
+		// Nothing re-applies the game's old rumble afterwards.
+		io.writes.clear();
+		pad.poll(t0 + Duration::from_millis(30), &mut io);
+		assert!(io.writes.is_empty());
+	}
+
+	#[test]
+	fn turning_leds_off_puts_the_light_bar_back() {
+		let mut io = Mock::default();
+		let (mut pad, _) = Pad::open(&mut io, Ds5Transport::Usb, Ds5Features::all()).unwrap();
+		pad.set_features(Ds5Features {
+			leds: false,
+			..Ds5Features::all()
+		});
+		pad.poll(Instant::now(), &mut io);
+		let w = &io.writes[0];
+		assert_ne!(w[1 + 1] & report::flag::B1_LED_COLOR, 0);
+		assert_eq!(&w[1 + 43..1 + 47], &[0, 0, 0, 0x40]);
+	}
+
+	#[test]
+	fn rumble_level_scales_host_and_fallback_rumble_and_applies_live() {
+		let mut io = Mock::default();
+		let (mut pad, _) = Pad::open(&mut io, Ds5Transport::Usb, Ds5Features::all()).unwrap();
+		let t0 = Instant::now();
+		pad.set_rumble_level(1);
+		let mut s = SetState::default();
+		s.set_rumble(240, 30);
+		pad.set_output(s);
+		pad.poll(t0, &mut io);
+		assert_eq!((io.writes[0][1 + 3], io.writes[0][1 + 2]), (80, 10), "weak = 1/3");
+		// Off while the motors run: written at once.
+		pad.set_rumble_level(0);
+		io.writes.clear();
+		pad.poll(t0 + Duration::from_millis(5), &mut io);
+		assert_eq!((io.writes[0][1 + 3], io.writes[0][1 + 2]), (0, 0));
+		// Strong again: the game's level comes back without a new host state.
+		pad.set_rumble_level(3);
+		io.writes.clear();
+		pad.poll(t0 + Duration::from_millis(10), &mut io);
+		assert_eq!((io.writes[0][1 + 3], io.writes[0][1 + 2]), (240, 30));
+	}
+
+	#[test]
+	fn turning_the_headset_route_on_writes_a_state() {
+		let mut io = Mock::default();
+		let mut pad = bt_pad(&mut io);
+		pad.poll(Instant::now(), &mut io);
+		io.writes.clear();
+		pad.set_headset_route(true);
+		pad.poll(Instant::now() + Duration::from_millis(5), &mut io);
+		let st = io.writes.iter().find(|w| w[0] == 0x31).expect("state write");
+		assert_ne!(st[3] & report::flag::B0_HEADPHONE_VOLUME, 0);
 	}
 }

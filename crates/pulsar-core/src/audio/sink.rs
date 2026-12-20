@@ -156,6 +156,10 @@ pub struct SinkRedirectGuard {
 	saved_default: Option<String>,
 	/// Set once we've actually switched, so `Drop` only restores if we changed it.
 	active: bool,
+	/// The sink's own (mute, volume) when we found it muted or at 0 and opened it up,
+	/// restored on drop. See [`SinkRedirectGuard::redirect_to`].
+	#[cfg_attr(not(windows), allow(dead_code))]
+	sink_level: Option<(String, bool, f32)>,
 }
 
 impl SinkRedirectGuard {
@@ -201,9 +205,40 @@ impl SinkRedirectGuard {
 				return Err(e);
 			}
 
+			// The virtual sink plays nowhere, so its own mute/volume silence nothing on the
+			// host — but they gate the client's audio: a muted (or 0 %) default endpoint makes
+			// the DualSense router fall back to process loopback, which also captures what the
+			// game renders to a virtual DualSense's endpoint (HD haptics as audio), so the
+			// client heard the haptics as crackle (measured 2026-12-21, Ghost of Tsushima: the
+			// sink had been left muted at 0). Open it up for the redirect; restored on drop.
+			let sink_level = match imp::endpoint_level(target_device_id) {
+				Ok((muted, scalar)) if muted || scalar <= 0.0 => {
+					match imp::set_endpoint_level(target_device_id, false, 1.0) {
+						Ok(()) => {
+							tracing::info!(
+								muted,
+								scalar,
+								"audio: host-silent sink was muted / at 0 - opened it for the session"
+							);
+							Some((target_device_id.to_string(), muted, scalar))
+						}
+						Err(e) => {
+							tracing::warn!("audio: could not open up the host-silent sink: {e}");
+							None
+						}
+					}
+				}
+				Ok(_) => None,
+				Err(e) => {
+					tracing::debug!("audio: host-silent sink level unknown: {e}");
+					None
+				}
+			};
+
 			Ok(Self {
 				saved_default: saved,
 				active: true,
+				sink_level,
 			})
 		}
 		#[cfg(not(windows))]
@@ -212,6 +247,7 @@ impl SinkRedirectGuard {
 			Ok(Self {
 				saved_default: None,
 				active: false,
+				sink_level: None,
 			})
 		}
 	}
@@ -227,6 +263,9 @@ impl Drop for SinkRedirectGuard {
 		#[cfg(windows)]
 		{
 			if self.active {
+				if let Some((id, muted, scalar)) = self.sink_level.take() {
+					let _ = imp::set_endpoint_level(&id, muted, scalar);
+				}
 				if let Some(orig) = self.saved_default.as_deref() {
 					// Best-effort restore; a failure here is logged by the callee.
 					let _ = set_default_render_device(orig);
@@ -811,6 +850,43 @@ mod imp {
 		}
 	}
 
+	unsafe fn endpoint_volume_of(
+		device_id: &str,
+	) -> Result<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume, String> {
+		let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+		let enumerator = device_enumerator()?;
+		let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+		let device = enumerator
+			.GetDevice(PCWSTR(wide.as_ptr()))
+			.map_err(|e| format!("GetDevice: {e}"))?;
+		device
+			.Activate::<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume>(CLSCTX_ALL, None)
+			.map_err(|e| format!("IAudioEndpointVolume: {e}"))
+	}
+
+	/// An endpoint's (muted, master volume scalar 0..1).
+	pub(super) fn endpoint_level(device_id: &str) -> Result<(bool, f32), String> {
+		unsafe {
+			let v = endpoint_volume_of(device_id)?;
+			let muted = v.GetMute().map_err(|e| format!("GetMute: {e}"))?.as_bool();
+			let scalar = v
+				.GetMasterVolumeLevelScalar()
+				.map_err(|e| format!("GetMasterVolumeLevelScalar: {e}"))?;
+			Ok((muted, scalar))
+		}
+	}
+
+	/// Set an endpoint's mute flag and master volume scalar.
+	pub(super) fn set_endpoint_level(device_id: &str, muted: bool, scalar: f32) -> Result<(), String> {
+		unsafe {
+			let v = endpoint_volume_of(device_id)?;
+			v.SetMasterVolumeLevelScalar(scalar.clamp(0.0, 1.0), std::ptr::null())
+				.map_err(|e| format!("SetMasterVolumeLevelScalar: {e}"))?;
+			v.SetMute(muted, std::ptr::null())
+				.map_err(|e| format!("SetMute: {e}"))
+		}
+	}
+
 	pub(super) fn set_default_render_device(device_id: &str) -> Result<(), String> {
 		// Wide, NUL-terminated copy for the undocumented API (never hand it a
 		// non-owned / non-terminated pointer — Sunshine copies the string too).
@@ -941,6 +1017,7 @@ mod tests {
 		let g = SinkRedirectGuard {
 			saved_default: None,
 			active: false,
+			sink_level: None,
 		};
 		assert_eq!(g.saved_default(), None);
 		drop(g);
@@ -951,6 +1028,7 @@ mod tests {
 		let g = SinkRedirectGuard {
 			saved_default: Some("{orig-device}".to_string()),
 			active: false, // inert: drop must NOT try to call Core Audio in a unit test
+			sink_level: None,
 		};
 		assert_eq!(g.saved_default(), Some("{orig-device}"));
 	}
