@@ -6,6 +6,7 @@
 //! * [`delay`] — the one-way delay-gradient estimator (trendline + over-use detector).
 //! * [`fec_policy`] — how many packets one XOR parity covers for a measured loss.
 //! * [`probe`] — the session-start bandwidth probe (packet trains → the start rate).
+//! * [`recovery`] — RFI reach and the controller's loss-recovery flip per codec.
 //! * [`repair`] — the client's video repair loop (seq gaps → reorder / FEC waits → NACK,
 //!   re-NACK, write-off; window counters incl. goodput; FEC share; keyframe pacing).
 //! * [`caps`] — the automatic ceiling (`auto_cap_kbps`) and the live path's cap.
@@ -24,13 +25,14 @@ pub mod memory;
 pub mod pacer;
 pub mod pong;
 pub mod probe;
+pub mod recovery;
 pub mod repair;
 
 mod controller;
 
 pub use controller::{
-	codec_from_wire, rate_floor_for_fps, Config, Controller, Decision, Sample, Signals, FLOOR_KBPS, KBPS_PER_FPS_FLOOR,
-	START_KBPS_NO_MEMORY,
+	codec_from_wire, point_key, rate_floor_for_fps, shortfall_due, Config, Controller, Decision, PointKey, Sample,
+	ShortfallNotice, Signals, FLOOR_KBPS, KBPS_PER_FPS_FLOOR, SHORTFALL_NOTICE_GAP, START_KBPS_NO_MEMORY,
 };
 pub use delay::DelayState;
 pub use ladder::Point;

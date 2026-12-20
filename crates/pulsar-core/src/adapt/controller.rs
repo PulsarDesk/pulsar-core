@@ -1152,6 +1152,27 @@ impl Controller {
 		r.clamp(FLOOR_KBPS.min(self.cap), self.cap)
 	}
 
+	/// The point a stream runs at: the controller's while it adapts (`auto`); with automatic
+	/// adjustment off the top rung — the picks (fitted to the monitor), else the native size.
+	pub fn stream_point(&self, auto: bool) -> Point {
+		if auto {
+			self.point()
+		} else {
+			self.points().first().copied().unwrap_or_else(|| self.point())
+		}
+	}
+
+	/// The fixed rate with automatic adjustment off (kbit/s): the user's bitrate pick
+	/// (`user_cap`, under the transport's cap), else what the controller measured as good
+	/// ([`Self::fixed_rate_kbps`]).
+	pub fn fixed_rate(&self) -> u32 {
+		if self.user_cap() > 0 {
+			self.user_cap().min(self.cap())
+		} else {
+			self.fixed_rate_kbps()
+		}
+	}
+
 	/// The rate a stall may be ridden out at: what the path proved lately or the last good rate.
 	fn safe_rate(&self) -> u32 {
 		let (pk, pw) = self.proven;
@@ -2801,6 +2822,97 @@ impl Controller {
 				}
 			}
 		}
+	}
+}
+
+/// A ladder point as (width, height, fps) — what the user sees, without the codec-dependent
+/// minimum rate.
+pub type PointKey = (u32, u32, u32);
+
+/// The user-visible key of a point.
+pub fn point_key(p: &Point) -> PointKey {
+	(p.width, p.height, p.fps)
+}
+
+/// Minimum gap between two "the link can't carry your pick" notices, so a point that flaps
+/// between two lighter rungs doesn't toast every window.
+pub const SHORTFALL_NOTICE_GAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether to tell the user about the current pick shortfall (`now` = `Controller::
+/// pick_shortfall` as (picked, current)): when there is one and it differs from the last one
+/// told (`last`, `since_last` ago), at most once per `SHORTFALL_NOTICE_GAP`. The same shortfall
+/// coming back after the link recovered is not repeated.
+pub fn shortfall_due(
+	last: Option<(PointKey, PointKey)>,
+	since_last: Option<std::time::Duration>,
+	now: Option<(PointKey, PointKey)>,
+) -> bool {
+	match now {
+		None => false,
+		Some(n) => last != Some(n) && since_last.is_none_or(|e| e >= SHORTFALL_NOTICE_GAP),
+	}
+}
+
+/// The throttle of the pick-shortfall notice (see [`shortfall_due`]): remembers the last
+/// shortfall told and when.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShortfallNotice {
+	told: Option<(PointKey, PointKey)>,
+	told_at: Option<std::time::Instant>,
+}
+
+impl ShortfallNotice {
+	/// The shortfall to tell the user now (`shortfall` = `Controller::pick_shortfall`), and
+	/// remember it as told; `None` = nothing to tell.
+	pub fn check(&mut self, shortfall: Option<(Point, Point)>, now: std::time::Instant) -> Option<(Point, Point)> {
+		let key = shortfall.map(|(a, b)| (point_key(&a), point_key(&b)));
+		if !shortfall_due(self.told, self.told_at.map(|t| now.saturating_duration_since(t)), key) {
+			return None;
+		}
+		let s = shortfall?;
+		self.told = key;
+		self.told_at = Some(now);
+		Some(s)
+	}
+}
+
+#[cfg(test)]
+mod shortfall_tests {
+	use super::*;
+	use std::time::Duration;
+
+	#[test]
+	fn shortfall_notice_is_told_once_per_change() {
+		let pick = (1920, 1080, 120);
+		let a = Some((pick, (1920, 1080, 60)));
+		let b = Some((pick, (1280, 720, 60)));
+		let s = Duration::from_secs;
+		// Nothing to tell.
+		assert!(!shortfall_due(None, None, None));
+		// First shortfall: told at once.
+		assert!(shortfall_due(None, None, a));
+		// Same one again: not repeated, however long ago.
+		assert!(!shortfall_due(a, Some(s(1)), a));
+		assert!(!shortfall_due(a, Some(s(600)), a));
+		// A different point: told, but not within the gap of the last notice.
+		assert!(!shortfall_due(a, Some(s(5)), b));
+		assert!(shortfall_due(a, Some(SHORTFALL_NOTICE_GAP), b));
+		// The link carries the pick again: nothing to tell.
+		assert!(!shortfall_due(b, Some(s(60)), None));
+	}
+
+	#[test]
+	fn the_notice_throttle_remembers_what_it_told() {
+		let pt = |w, h, fps| Point { width: w, height: h, fps, min_kbps: 0 };
+		let a = Some((pt(1920, 1080, 120), pt(1920, 1080, 60)));
+		let b = Some((pt(1920, 1080, 120), pt(1280, 720, 60)));
+		let t0 = std::time::Instant::now();
+		let mut n = ShortfallNotice::default();
+		assert!(n.check(None, t0).is_none());
+		assert_eq!(n.check(a, t0).map(|(_, c)| c.fps), Some(60));
+		assert!(n.check(a, t0 + Duration::from_secs(600)).is_none());
+		assert!(n.check(b, t0 + Duration::from_secs(5)).is_none());
+		assert_eq!(n.check(b, t0 + SHORTFALL_NOTICE_GAP).map(|(_, c)| c.height), Some(720));
 	}
 }
 

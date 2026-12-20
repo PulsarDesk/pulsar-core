@@ -495,6 +495,84 @@ impl FecPolicy {
 	}
 }
 
+/// Whether a host session starts with parity: one that crosses the internet (relayed, or direct
+/// to a non-LAN address, see [`is_lan_ip`]) — its first losses would otherwise cost a keyframe
+/// before the first stats window could turn parity on. `peer` = the peer's address, if known.
+pub fn starts_on_wan(relayed: bool, peer: Option<std::net::IpAddr>) -> bool {
+	relayed || !peer.is_some_and(is_lan_ip)
+}
+
+/// A parity ratio as the forwarder reads it live (‰, `0` = no parity).
+pub fn ratio_milli(ratio: f32) -> u16 {
+	(ratio * 1000.0).round() as u16
+}
+
+/// What [`HostFecControl::on_stats`] decided for one client stats window.
+#[derive(Clone, Copy, Debug)]
+pub struct HostFecStep {
+	/// The new parity ratio (`FecPolicy::on_window`) and the same in ‰ for the forwarder.
+	pub ratio: f32,
+	pub ratio_milli: u16,
+	/// The window's pre-repair loss in ‰ (0..=1000) — the pacer's loss signal
+	/// (`pacer::next_loss_word`).
+	pub raw_loss_permille: u64,
+	/// Host time since the previous window (ms) and what the forwarder sent in it.
+	pub window_ms: u32,
+	pub sent: crate::service::media::MediaSendSnapshot,
+}
+
+/// The host's per-session parity control: turns each client stats window plus the forwarder's
+/// send counters into a [`FecWindow`] for the [`FecPolicy`], and reports the new ratio and the
+/// pacer's loss signal. Shared by the hosts (desktop, PS5); the caller stores the results in
+/// whatever its forwarder reads.
+pub struct HostFecControl {
+	policy: FecPolicy,
+	sent_prev: crate::service::media::MediaSendSnapshot,
+	at_prev: std::time::Instant,
+}
+
+impl HostFecControl {
+	/// Start with `policy`; the first window is measured from `sent`'s counters at `now`.
+	pub fn new(policy: FecPolicy, sent: &crate::service::media::MediaSendStats, now: std::time::Instant) -> Self {
+		Self { policy, sent_prev: sent.snapshot(), at_prev: now }
+	}
+
+	/// The policy (its ratio, last raw loss, hold reason, … for logging).
+	pub fn policy(&self) -> &FecPolicy {
+		&self.policy
+	}
+
+	/// One client stats window `cs`, arrived at `now`; `sent` = the forwarder's counters.
+	pub fn on_stats(
+		&mut self,
+		cs: &crate::service::ClientStats,
+		sent: &crate::service::media::MediaSendStats,
+		now: std::time::Instant,
+	) -> HostFecStep {
+		let sent_now = sent.snapshot();
+		let sent = sent_now.since(&self.sent_prev);
+		let window_ms = now.duration_since(self.at_prev).as_millis().min(u32::MAX as u128) as u32;
+		(self.sent_prev, self.at_prev) = (sent_now, now);
+		let w = FecWindow {
+			loss: cs.loss,
+			nack_ok: cs.nack_ok,
+			fec_ok: cs.fec_ok,
+			sent_pkts: sent.video_pkts,
+			window_ms,
+			kbps: cs.kbps,
+			fps: point_label_fps(&cs.point),
+			rtt_ms: cs.rtt_ms,
+			video_bytes: sent.video_bytes,
+			parity_pkts: sent.parity_pkts,
+			parity_bytes: sent.parity_bytes,
+			rtx_bytes: sent.rtx_bytes,
+		};
+		let ratio = self.policy.on_window(&w);
+		let raw_loss_permille = (self.policy.last_raw_loss() * 1000.0).round().clamp(0.0, 1000.0) as u64;
+		HostFecStep { ratio, ratio_milli: ratio_milli(ratio), raw_loss_permille, window_ms, sent }
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -952,5 +1030,40 @@ mod tests {
 		for a in ["2.28.36.116", "100.72.1.1", "8.8.8.8", "2001:db8::1", "::ffff:8.8.8.8"] {
 			assert!(!is_lan_ip(a.parse::<IpAddr>().unwrap()), "{a}");
 		}
+	}
+
+	#[test]
+	fn host_control_measures_each_window_from_the_send_counters() {
+		use crate::service::media::MediaSendStats;
+		use std::time::{Duration, Instant};
+		let sent = MediaSendStats::default();
+		let t0 = Instant::now();
+		let mut c = HostFecControl::new(FecPolicy::new(true), &sent, t0);
+		assert_eq!(ratio_milli(c.policy().ratio()), ratio_milli(FecPolicy::new(true).ratio()));
+		for _ in 0..100 {
+			sent.add_video(1200);
+		}
+		sent.add_parity(1200);
+		let cs = crate::service::ClientStats { loss: 0.0, kbps: 8000, point: "1080p60".into(), ..Default::default() };
+		let step = c.on_stats(&cs, &sent, t0 + Duration::from_millis(2000));
+		assert_eq!(step.window_ms, 2000);
+		assert_eq!(step.sent.video_pkts, 100);
+		assert_eq!(step.sent.parity_pkts, 1);
+		assert_eq!(step.ratio_milli, ratio_milli(step.ratio));
+		assert_eq!(step.raw_loss_permille, (c.policy().last_raw_loss() * 1000.0).round() as u64);
+		// The next window counts only what was sent since.
+		sent.add_video(1200);
+		let step = c.on_stats(&cs, &sent, t0 + Duration::from_millis(3000));
+		assert_eq!((step.window_ms, step.sent.video_pkts, step.sent.parity_pkts), (1000, 1, 0));
+	}
+
+	#[test]
+	fn a_session_starts_on_wan_unless_direct_to_a_lan_peer() {
+		let lan: std::net::IpAddr = "192.168.1.5".parse().unwrap();
+		let wan: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+		assert!(!starts_on_wan(false, Some(lan)));
+		assert!(starts_on_wan(true, Some(lan)));
+		assert!(starts_on_wan(false, Some(wan)));
+		assert!(starts_on_wan(false, None));
 	}
 }
