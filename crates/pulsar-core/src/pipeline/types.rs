@@ -251,6 +251,96 @@ impl CaptureMethod {
 	}
 }
 
+// ── Wire ids ────────────────────────────────────────────────────────────────────────
+// The ids `StreamReq` / `StreamCaps` and the apps' settings carry. `from_wire` takes exactly
+// the ids the desktop app accepted (case-sensitive, no trimming); it returns `None` for
+// anything else so each caller keeps its own fallback. Note the serde names differ for
+// `CaptureMethod::AvFoundation` (serde `av-foundation`, wire `avfoundation`).
+
+impl VCodec {
+	/// The wire codec id (`"h264"`, `"h265"`, `"av1"`).
+	pub fn wire_id(self) -> &'static str {
+		match self {
+			Self::H264 => "h264",
+			Self::H265 => "h265",
+			Self::Av1 => "av1",
+		}
+	}
+
+	/// The codec of an exact wire id (see [`Self::wire_id`]); aliases (`hevc`, `avc`) and other
+	/// spellings are `None`.
+	pub fn from_wire(id: &str) -> Option<Self> {
+		match id {
+			"h264" => Some(Self::H264),
+			"h265" => Some(Self::H265),
+			"av1" => Some(Self::Av1),
+			_ => None,
+		}
+	}
+}
+
+impl HwEncoder {
+	/// UI/wire id for an encoder backend (the `StreamCaps.encoders` / settings vocabulary).
+	pub fn wire_id(self) -> &'static str {
+		match self {
+			Self::Auto => "auto",
+			Self::Nvenc => "nvenc",
+			Self::Amf => "amf",
+			Self::Vaapi => "vaapi",
+			Self::Qsv => "qsv",
+			Self::VideoToolbox => "videotoolbox",
+			Self::Vulkan => "vulkan",
+			Self::MediaFoundation => "mediafoundation",
+			Self::Rkmpp => "rkmpp",
+			Self::Software => "software",
+		}
+	}
+
+	/// The encoder of a wire id (see [`Self::wire_id`]), plus the legacy ids persisted
+	/// configs still carry: `quicksync` (the UI's old value for QSV) and `mf`.
+	pub fn from_wire(id: &str) -> Option<Self> {
+		Some(match id {
+			"auto" => Self::Auto,
+			"nvenc" => Self::Nvenc,
+			"amf" => Self::Amf,
+			"vaapi" => Self::Vaapi,
+			"qsv" | "quicksync" => Self::Qsv,
+			"videotoolbox" => Self::VideoToolbox,
+			"vulkan" => Self::Vulkan,
+			"mediafoundation" | "mf" => Self::MediaFoundation,
+			"rkmpp" => Self::Rkmpp,
+			"software" => Self::Software,
+			_ => return None,
+		})
+	}
+}
+
+impl CaptureMethod {
+	/// The capture method's id (the ffmpeg input device name).
+	pub fn wire_id(self) -> &'static str {
+		match self {
+			Self::X11grab => "x11grab",
+			Self::Kmsgrab => "kmsgrab",
+			Self::Gdigrab => "gdigrab",
+			Self::Ddagrab => "ddagrab",
+			Self::AvFoundation => "avfoundation",
+		}
+	}
+
+	/// The capture method of an exact id (see [`Self::wire_id`]). `kmsgrab` parses here; an
+	/// app that cannot run it (no DRM_PRIME download stage) must refuse it itself.
+	pub fn from_wire(id: &str) -> Option<Self> {
+		Some(match id {
+			"x11grab" => Self::X11grab,
+			"kmsgrab" => Self::Kmsgrab,
+			"gdigrab" => Self::Gdigrab,
+			"ddagrab" => Self::Ddagrab,
+			"avfoundation" => Self::AvFoundation,
+			_ => return None,
+		})
+	}
+}
+
 impl HwEncoder {
 	/// The ffmpeg encoder name for a codec, or `None` if unsupported by this hw.
 	pub fn ffmpeg_name(self, codec: VCodec) -> Option<&'static str> {

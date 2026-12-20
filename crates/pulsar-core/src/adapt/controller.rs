@@ -443,10 +443,10 @@ impl Config {
 
 /// Map a wire codec id (`h264` / `h265` / `hevc` / `av1`) to the ladder's codec.
 pub fn codec_from_wire(id: &str) -> VCodec {
+	// Lenient on purpose: trimmed, any case, `hevc` for H.265; anything else is H.264.
 	match id.trim().to_ascii_lowercase().as_str() {
-		"h265" | "hevc" => VCodec::H265,
-		"av1" => VCodec::Av1,
-		_ => VCodec::H264,
+		"hevc" => VCodec::H265,
+		other => VCodec::from_wire(other).unwrap_or(VCodec::H264),
 	}
 }
 
