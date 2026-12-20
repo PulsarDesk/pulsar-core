@@ -5,6 +5,7 @@
 //!   host's loss-recovery mode. Fed with loss / keepalive RTT / per-frame arrival times.
 //! * [`delay`] — the one-way delay-gradient estimator (trendline + over-use detector).
 //! * [`fec_policy`] — how many packets one XOR parity covers for a measured loss.
+//! * [`hdr`] — HDR10 negotiation (end-to-end possible? re-decided per codec) and the HDR card.
 //! * [`probe`] — the session-start bandwidth probe (packet trains → the start rate).
 //! * [`recovery`] — RFI reach and the controller's loss-recovery flip per codec.
 //! * [`repair`] — the client's video repair loop (seq gaps → reorder / FEC waits → NACK,
@@ -20,6 +21,7 @@
 pub mod caps;
 pub mod delay;
 pub mod fec_policy;
+pub mod hdr;
 pub mod ladder;
 pub mod memory;
 pub mod pacer;
