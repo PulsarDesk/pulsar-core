@@ -199,6 +199,11 @@ pub struct Config {
 	/// Pulsar menu. Settings → Security; default off.
 	#[serde(default)]
 	pub watch_only: bool,
+	/// Host: bring the Connections window to the front (and give it focus) when a remote-desktop
+	/// session starts. Off = it opens in the taskbar only and a notice says who connected, so the
+	/// host's game or work keeps the focus. Settings → Security; default off.
+	#[serde(default)]
+	pub connections_window_forward: bool,
 }
 
 /// What a host's live one-time-password store must do after a settings change: `Some(true)`
@@ -254,6 +259,7 @@ impl Default for Config {
 			share_cursor_label: true,
 			start_view_only: false,
 			watch_only: false,
+			connections_window_forward: false,
 		}
 	}
 }
@@ -640,6 +646,8 @@ mod tests {
 		assert!(!c.mute_host_audio); // default-false
 		// Control starts as it always did: the host grants it, the client sends input.
 		assert!(!c.start_view_only && !c.watch_only);
+		// A new remote session no longer pulls the Connections window over the host's work.
+		assert!(!c.connections_window_forward);
 	}
 
 	#[test]
