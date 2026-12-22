@@ -1634,7 +1634,7 @@ impl Pump {
 					into,
 					wanted,
 				};
-				self.work(i, move |port| receiver::run(port, inc, config));
+				self.work(i, false, move |port| receiver::run(port, inc, config));
 			}
 			Control::Get { path, .. } => {
 				let known = self.known.get(&id).cloned();
@@ -1644,7 +1644,7 @@ impl Pump {
 					}
 					self.served.push((id.clone(), path.clone()));
 				}
-				self.work(i, move |port| {
+				self.work(i, true, move |port| {
 					// What we started ourselves goes on as we said; a fetch is the other side's choice.
 					let mut existing = Existing::NewCopy;
 					let mut to = String::new();
@@ -1693,8 +1693,8 @@ impl Pump {
 		}
 	}
 
-	/// Run the pipe's worker thread.
-	fn work(&mut self, i: usize, f: impl FnOnce(Port) -> End + Send + 'static) {
+	/// Run the pipe's worker thread. `outgoing`: it sends.
+	fn work(&mut self, i: usize, outgoing: bool, f: impl FnOnce(Port) -> End + Send + 'static) {
 		let p = &mut self.pipes[i];
 		let (input, input_rx) = std_mpsc::channel();
 		let (out_tx, out) = mpsc::channel(64);
@@ -1713,16 +1713,19 @@ impl Pump {
 			stop: stop.clone(),
 		});
 		let (ended, wake, pipe) = (self.ended_tx.clone(), self.wake.clone(), p.id);
+		let dir = &self.config.state_dir;
+		let line = work::Claim::reserve(dir, &self.key, &p.transfer, outgoing, &stop);
 		let run = std::thread::Builder::new()
 			.name("xfer".into())
 			.spawn(move || {
 				// A callback of the app may panic. Without a word the transfer would hang for ever.
 				let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(port)));
+				drop(line);
 				let _ = ended.send((pipe, end.unwrap_or(End::Crashed)));
 				wake.notify_one();
 			});
 		if run.is_err() {
-			let _ = self.ended_tx.send((pipe, End::Stopped(Reason::Busy)));
+			let _ = self.ended_tx.send((pipe, End::Crashed));
 		}
 	}
 
@@ -1937,7 +1940,7 @@ impl Pump {
 						existing: s.job.existing,
 					};
 					let config = self.config.clone();
-					self.work(self.pipes.len() - 1, move |port| {
+					self.work(self.pipes.len() - 1, true, move |port| {
 						sender::run(port, out, config)
 					});
 				}

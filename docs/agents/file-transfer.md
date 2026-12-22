@@ -234,7 +234,9 @@ again from the stored path. A tree item without a time is sent from its beginnin
 
 **Two windows on one host.** The engines of one process know each other by state folder and peer. A new
 session takes over what runs, as the old one may be dead already. When a session ends, what it
-left goes on in another one with the same peer at once. `pause`, `resume`, `cancel` and `answer` work
+left goes on in another one with the same peer at once. The workers of one transfer stand in line in
+the order they were started (`work::Claim`, taken before the thread begins): a new one stops those
+before it and waits until they have told their last status. `pause`, `resume`, `cancel` and `answer` work
 from any of them.
 
 The receiver offers `from` and the checksum of the block before it. The sender compares that with

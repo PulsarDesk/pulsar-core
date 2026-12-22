@@ -293,11 +293,12 @@ impl Reporter {
 }
 
 /// The transfers that run in this process, whatever session they belong to: after a quick
-/// reconnect the old session's worker may still hold the partial file.
-static RUNNING: LazyLock<Mutex<HashMap<Place, Arc<Stop>>>> = LazyLock::new(Mutex::default);
+/// reconnect the old session's worker may still hold the partial file. Those for one place are in
+/// the order they were started, and the first of them has it.
+static RUNNING: Mutex<Vec<(Place, Arc<Stop>)>> = Mutex::new(Vec::new());
 
 /// Which transfer: the state folder (each role has its own), the peer, the id, and which end.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Place {
 	dir: PathBuf,
 	peer: String,
@@ -305,8 +306,8 @@ pub struct Place {
 	outgoing: bool,
 }
 
-/// Holds the place of a running transfer.
-pub struct Claim(Place);
+/// Holds the place of a transfer, or one in the line for it.
+pub struct Claim(Arc<Stop>);
 
 /// Does this one run, in whatever session, and is not about to end?
 pub fn running(dir: &Path, peer: &str, id: &str) -> bool {
@@ -322,6 +323,11 @@ fn any(dir: &Path, peer: &str, id: &str, is: impl Fn(&Stop) -> bool) -> bool {
 	let g = RUNNING.lock().unwrap();
 	g.iter()
 		.any(|(p, stop)| p.dir == dir && p.peer == peer && p.id == id && is(stop))
+}
+
+/// Does any worker still use its files and what is stored of it?
+pub fn in_use(dir: &Path, peer: &str, id: &str) -> bool {
+	any(dir, peer, id, |_| true)
 }
 
 /// End what runs with this peer, and wait until it has let go of its files.
@@ -358,33 +364,48 @@ pub fn stop(dir: &Path, peer: &str, id: &str, why: Reason) -> bool {
 }
 
 impl Claim {
-	/// Take over from an older session's worker: it is stopped and waited for.
+	/// Get in line, before the worker's thread runs: that may take a while to begin, and by then
+	/// there may be a successor.
+	pub fn reserve(dir: &Path, peer: &str, id: &str, outgoing: bool, stop: &Arc<Stop>) -> Self {
+		let place = Place {
+			dir: dir.into(),
+			peer: peer.into(),
+			id: id.into(),
+			outgoing,
+		};
+		RUNNING.lock().unwrap().push((place, stop.clone()));
+		Self(stop.clone())
+	}
+
+	/// Take over from the workers before this one: they are stopped and waited for. `None`: its
+	/// place is reserved, and whoever did that lets go of it.
 	pub fn take(
 		dir: &Path,
 		peer: &str,
 		id: &str,
 		outgoing: bool,
 		stop: &Arc<Stop>,
-	) -> Result<Self, Reason> {
-		let key = Place {
-			dir: dir.into(),
-			peer: peer.into(),
-			id: id.into(),
-			outgoing,
-		};
+	) -> Result<Option<Self>, Reason> {
+		let this = |s: &Arc<Stop>| Arc::ptr_eq(s, stop);
+		let reserved = RUNNING.lock().unwrap().iter().any(|(_, s)| this(s));
+		let claim = (!reserved).then(|| Self::reserve(dir, peer, id, outgoing, stop));
 		let end = Instant::now() + Duration::from_secs(20);
 		loop {
+			// (Looked at first: one that is stopped itself takes nothing over.)
+			let stopped = stop.on();
 			{
-				let mut g = RUNNING.lock().unwrap();
-				match g.get(&key) {
-					Some(old) => old.stop(Reason::Disconnected),
-					None => {
-						g.insert(key.clone(), stop.clone());
-						return Ok(Self(key));
-					}
+				let g = RUNNING.lock().unwrap();
+				let place = g.iter().find(|(_, s)| this(s)).map(|(p, _)| p);
+				let before = g.iter().take_while(|(_, s)| !this(s));
+				let mut before = before.filter(|(p, _)| Some(p) == place).peekable();
+				if before.peek().is_none() {
+					return Ok(claim);
+				}
+				if !stopped {
+					before.for_each(|(_, s)| s.stop(Reason::Disconnected));
 				}
 			}
-			if stop.on() {
+			if stopped {
 				return Err(stop.why());
 			}
 			if Instant::now() > end {
@@ -397,7 +418,8 @@ impl Claim {
 
 impl Drop for Claim {
 	fn drop(&mut self) {
-		RUNNING.lock().unwrap().remove(&self.0);
+		let mut g = RUNNING.lock().unwrap();
+		g.retain(|(_, s)| !Arc::ptr_eq(s, &self.0));
 	}
 }
 
@@ -407,4 +429,49 @@ pub fn test_dir(name: &str) -> std::path::PathBuf {
 	let _ = std::fs::remove_dir_all(&d);
 	std::fs::create_dir_all(&d).unwrap();
 	d
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The thread of a worker that was told to stop may begin only after its successor has: that one
+	/// goes on, and the app does not hear of the end of the old one after its beginning.
+	#[test]
+	fn a_worker_that_comes_too_late_stops_nobody() {
+		let d = test_dir("work-late");
+		let (late, new) = (Arc::new(Stop::default()), Arc::new(Stop::default()));
+		late.stop(Reason::Disconnected);
+		let claim = Claim::take(&d, "aa", "1", false, &new).ok().unwrap();
+		let r = Claim::take(&d, "aa", "1", false, &late);
+		assert_eq!(r.err(), Some(Reason::Disconnected));
+		assert!(!new.on());
+		drop(claim);
+	}
+
+	/// ... and with its place reserved it comes first, though its thread is the last to begin.
+	#[test]
+	fn workers_have_their_turn_in_the_order_they_were_started() {
+		let d = test_dir("work-line");
+		let stop = || Arc::new(Stop::default());
+		let (old, new, other) = (stop(), stop(), stop());
+		let first = Claim::reserve(&d, "aa", "1", false, &old);
+		let second = Claim::reserve(&d, "aa", "1", false, &new);
+		// (The other end of the same transfer is another place.)
+		assert!(Claim::take(&d, "aa", "1", true, &other).is_ok());
+		let (dir, stop) = (d.clone(), new.clone());
+		let t = std::thread::spawn(move || Claim::take(&dir, "aa", "1", false, &stop).is_ok());
+		while !old.on() {
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		std::thread::sleep(Duration::from_millis(100));
+		assert!(!t.is_finished() && in_use(&d, "aa", "1"));
+		assert!(Claim::take(&d, "aa", "1", false, &old).is_ok_and(|c| c.is_none()));
+		assert!(!t.is_finished());
+		drop(first);
+		assert!(t.join().unwrap() && !new.on());
+		assert!(running(&d, "aa", "1") && !ending(&d, "aa", "1"));
+		drop(second);
+		assert!(!in_use(&d, "aa", "1"));
+	}
 }
