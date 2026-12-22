@@ -58,7 +58,9 @@ Finish                              ->
 
 To fetch, the receiver opens the pipe with `Get {id, path}`, and the `Offer` comes back on it. An
 empty path means "go on with your transfer of this id". `Drop {id}` tells the other side to forget
-one that was given up while it did not run.
+one that was given up while it did not run. A pipe the peer opens for an id replaces the peer's
+older pipe of that id, and an `Offer` replaces our own `Get` that is still waiting: so both sides may
+go on at the same moment. The side that serves a fetch may go on with it too.
 
 **Adding to it.** A new optional JSON field needs `#[serde(default)]`. A new record or frame kind
 is skipped by older versions. Anything they must understand needs a higher `VERSION`, looked at in
@@ -74,16 +76,21 @@ Nothing is announced in capabilities, because a client has no way to announce an
   something waits to be sent.
 - To an old peer single files go as before: 2048-byte `FileChunk`s, no more than 12 at a time, 8
   MB/s. `Status::confirmed` is `false`, as nobody tells whether they arrived. A folder fails with
-  `PeerTooOld`. A fetch sends `FsGet`.
+  `PeerTooOld`. A fetch sends `FsGet`; a fetch the app marked as a folder fails with `PeerTooOld`.
+- A transfer that ran with a new peer is never finished the old way: when that peer comes back with
+  an older Pulsar, or answers too late, it waits and says `Hello` again.
 - From an old peer `FileBegin` / `FileChunk` / `FileEnd` are written to disk by index. Holes are
   reported as `Incomplete` and the partial file is deleted. An old host's refusal (an empty file of
   one chunk) is `NotFound`.
+- A file from an old peer that has no control ends as `Failed(NoControl)`, one report per file. The
+  peer hears nothing from the engine, so the app may tell it.
 - An old client's `FsList` / `FsGet` still reach `DataHandlers::on_fs`; the app keeps answering
   them the old way.
 
 ## Flow control and the stream
 
-- **Bounded memory.** The receiver grants 4096 segments (4.6 MB) beyond what its thread has
+- **Bounded memory.** The receiver takes 8192 announced files or 8 MiB of names ahead, and 64 MiB
+  from an old peer's messages. It grants 4096 segments (4.6 MB) beyond what its thread has
   written. A sender holds what is in flight, 4 MB of records at most, and one listing per folder
   level. The queue into the engine drops when it is full, which the pipe repairs.
 - **Loss** is found by time: a segment sent well before one that arrived is lost. The allowance for
@@ -117,19 +124,25 @@ Identity: a random 128-bit id made by the side that starts, **and** the peer's s
 The receiver's journal is filed under a hash of both, so another device that learned an id finds
 nothing. The same sources sent to the same place again, while that is unfinished, go on with it.
 
-In `Config::state_dir` (created for this user only):
+In `Config::state_dir` (created for this user only; one folder per role, as a peer can be both host
+and client of this device):
 
 - `job-<id>.json`: something this device started, until it is over.
 - `in-<key>.log`: one JSON line per saved file and per checked block.
 
 The next session with the peer starts what is left by itself, except what a user paused or what
-needs something first (`NoSpace`, `NoControl`, ...): `resume` continues those. The sender walks the
+needs something first (`NoSpace`, `NoControl`, ...): `resume` continues those, and
+`Stored::reason` says which it is. A source that is gone for now (an unplugged disk, a share that is
+offline) pauses with `Unreadable`, also in the middle of a copy; it is never taken for an empty
+folder. Links into `/proc` and `/dev/fd` (a file handle) are not stored, as they mean something else
+later. A transfer that is complete needs `accept` again before more comes in under its id. The sender walks the
 tree again, and the receiver skips what it has.
 
 After a restart the end of the journal is not trusted, because a power cut can keep the journal
 and lose the data. Partial files are flushed every 64 MiB and files from 4 MiB when complete.
 Blocks after the last flush are read back and compared; small files of the last 40 s are sent
-again and replace themselves.
+again and replace themselves. The doubt is noted in the journal, so a second restart does not
+forget it. The space check counts only what is still missing.
 
 The receiver offers `from` and the checksum of the block before it. The sender compares that with
 its file and starts at 0 when it differs, so a source that changed is never glued to old data.
@@ -161,13 +174,18 @@ saved a second time with a number.
 
 A file appears under its name only when it is complete and checked. Until then it is
 `.pulsar-<key>.part` (or `.tmp`) in the target folder. Modification times and, between Unix
-systems, the executable bit are kept.
+systems, the executable bit are kept. `Config::file_mode` gives every file the same permissions
+instead (the PS5 needs 0755, and Windows has no bit to send).
+
+A single file the system refuses to take (permissions, a virus scanner) is left out and reported as
+`DiskError`; the rest goes on. On Windows a file that is in use for a moment is tried again.
 
 ## Access
 
 `Config::allowed` is asked before every burst and every incoming batch. `false` stops all copies in
 both directions on both sides with `NoControl`; they do not go on by themselves. On a host it must
-combine "this guest has control" with "still paired and connected". `accept` decides whether and
+combine "this guest has control" with "still paired and connected". `forget_peer` ends what still
+runs before it deletes the state. `accept` decides whether and
 where an offer goes, and must check `Offer::dest` against the folders the guest may write to.
 `resolve` does the same for reading; hidden parts of a tree are a `Source::filter`. By default
 everything is refused, so a client is asked for nothing unless its app says so.

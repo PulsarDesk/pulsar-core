@@ -15,7 +15,7 @@
 //! config.on_status = std::sync::Arc::new(|s| println!("{} {:?} {}/{:?}", s.name, s.state, s.bytes, s.bytes_total));
 //! let files = Transfers::start(&session, config).await;
 //! files.send(vec![Source::path("/games/Portal")], "");
-//! files.fetch("Documents/save.zip", &downloads);
+//! files.fetch("Documents/save.zip", false, &downloads);
 //! while let Some(bytes) = session.recv().await {
 //!     if files.on_payload(&bytes) {
 //!         continue;
@@ -78,11 +78,12 @@ pub enum Reason {
 	Incomplete,
 	/// The other side broke the rules.
 	Protocol,
-	/// One file: it could not be read.
+	/// One file: it could not be read. The whole transfer: its source cannot be reached just now (a
+	/// disk that is not plugged in).
 	Unreadable,
 	/// One file: it kept changing while it was copied.
 	Changed,
-	/// One file: the target cannot store this name.
+	/// One file: the target does not take it under this name.
 	BadName,
 	/// An id of a later version.
 	#[serde(other)]
@@ -155,7 +156,15 @@ impl Reason {
 		use Reason::*;
 		matches!(
 			self,
-			Paused | Disconnected | NoControl | NoSpace | Busy | DiskError | Corrupt | Other
+			Paused
+				| Disconnected
+				| NoControl
+				| NoSpace
+				| Busy
+				| DiskError
+				| Corrupt
+				| Unreadable
+				| Other
 		)
 	}
 }
@@ -169,7 +178,8 @@ pub enum State {
 	/// Can go on: by itself after a reconnect ([`Reason::Disconnected`]), otherwise with
 	/// [`Transfers::resume`].
 	Paused(Reason),
-	/// Over, and nothing is kept of it.
+	/// Over, and nothing is kept of it. An old peer that may not send ([`Config::allowed`]) shows
+	/// as `Failed(NoControl)`: it hears nothing from the engine, so the app may want to tell it.
 	Failed(Reason),
 	Done,
 }
@@ -269,7 +279,9 @@ pub fn accept_requested() -> Accept {
 /// `allowed`, which is asked many times a second.
 #[derive(Clone)]
 pub struct Config {
-	/// A private folder of the app for what is needed to go on after a restart.
+	/// A private folder of the app for what is needed to go on after a restart. One for each role
+	/// (host, client): the engine goes on with whatever it finds for a peer, and a peer that has
+	/// changed roles meanwhile would refuse that.
 	pub state_dir: PathBuf,
 	/// Host: has this guest control, and is it still paired / connected with it? `false` stops
 	/// everything at once. Client: leave it `true`.
@@ -285,6 +297,9 @@ pub struct Config {
 	pub free_space: FreeSpace,
 	/// Transfers that run at the same time; more wait.
 	pub parallel: usize,
+	/// Unix: the permissions of received files, e.g. `0o755` where everything may be started.
+	/// `None`: the system's default, and the executable bit as the sender has it.
+	pub file_mode: Option<u32>,
 	/// Tests: called with the length before each write to the target.
 	#[doc(hidden)]
 	pub before_write: Option<Arc<dyn Fn(usize) -> std::io::Result<()> + Send + Sync>>,
@@ -300,6 +315,7 @@ impl Config {
 			on_status: Arc::new(|_| {}),
 			free_space: Arc::new(free_space),
 			parallel: 3,
+			file_mode: None,
 			before_write: None,
 		}
 	}
@@ -334,18 +350,23 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 #[cfg(windows)]
 pub fn free_space(dir: &Path) -> Option<u64> {
 	use std::os::windows::ffi::OsStrExt;
-	let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-	let mut free = 0u64;
-	// SAFETY: a NUL-terminated path and one valid out pointer; the others may be null.
-	let ok = unsafe {
-		windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-			path.as_ptr(),
-			&mut free,
-			std::ptr::null_mut(),
-			std::ptr::null_mut(),
-		)
+	let ask = |dir: &Path| {
+		let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+		let mut free = 0u64;
+		// SAFETY: a NUL-terminated path and one valid out pointer; the others may be null.
+		let ok = unsafe {
+			windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+				path.as_ptr(),
+				&mut free,
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+			)
+		};
+		(ok != 0).then_some(free)
 	};
-	(ok != 0).then_some(free)
+	// It takes no path of 260 characters or more: then a folder above it, on the same disk.
+	let long = |d: &Path| d.as_os_str().encode_wide().count() >= 240;
+	ask(dir).or_else(|| ask(dir.ancestors().find(|d| !long(d)).filter(|_| long(dir))?))
 }
 
 #[cfg(test)]

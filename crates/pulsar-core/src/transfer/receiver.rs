@@ -26,8 +26,9 @@ pub const SPARE: u64 = 32 * 1024 * 1024;
 /// A partial file is flushed to the disk after this much, and so is a finished one of this size.
 const FLUSH_EVERY: u64 = 64 * 1024 * 1024;
 const FLUSH_FILE: u64 = 4 * 1024 * 1024;
-/// Entries that wait for their data. The sender announces fewer.
-const AHEAD_MAX: usize = 100_000;
+/// Entries that wait for their data, and the bytes of their paths. The sender announces 512.
+const AHEAD_MAX: usize = 8192;
+const AHEAD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Finding a free name and taking it is one step for all transfers of this process.
 static NAMING: Mutex<()> = Mutex::new(());
@@ -46,7 +47,12 @@ pub struct Incoming {
 pub fn run(mut port: Port, inc: Incoming, config: Config) -> End {
 	let name = paths::local_name(&inc.name, Rules { windows: true });
 	let mut report = Reporter::new(config.clone(), &inc.id, &inc.peer, false, &name);
-	let r = receive(&mut port, inc, name, config, &mut report);
+	// Held until the last report: the worker that takes over reports after it.
+	let claim = Claim::take(&config.state_dir, &inc.peer, &inc.id, false, &port.stop);
+	let r = match &claim {
+		Ok(_) => receive(&mut port, inc, name, config, &mut report),
+		Err(why) => Err(*why),
+	};
 	// Stopped from outside: that is the reason, whatever failed because of it.
 	let r = r.map_err(|why| if port.stop.on() { port.stop.why() } else { why });
 	report.finish(r)
@@ -59,27 +65,35 @@ fn receive(
 	config: Config,
 	report: &mut Reporter,
 ) -> Result<(), Reason> {
-	let _claim = Claim::take(format!("in-{}-{}", inc.peer, inc.id), &port.stop)?;
+	let into = inc.into;
+	let ask = || match &into {
+		Some(dir) => Ok(dir.clone()),
+		None => (config.accept)(&Offer {
+			requested: false,
+			name: name.clone(),
+			folder: inc.folder,
+			dest: inc.dest.clone(),
+		}),
+	};
 	let journal = match Journal::load(&config.state_dir, &inc.peer, &inc.id) {
-		Some(j) => j,
-		None => {
-			let root = match inc.into {
-				Some(dir) => dir,
-				None => {
-					let offer = Offer {
-						requested: false,
-						name: name.clone(),
-						folder: inc.folder,
-						dest: inc.dest,
-					};
-					(config.accept)(&offer)?
+		Some(mut j) => {
+			// It was complete: this may be a sender that did not hear so, or one that uses an old
+			// permission to send more.
+			if j.ended() {
+				if let Err(why) = ask() {
+					j.end();
+					return Err(why);
 				}
-			};
+			}
+			j
+		}
+		None => {
+			let root = ask()?;
 			std::fs::create_dir_all(&root).map_err(|e| disk(&e))?;
 			let head = Head {
-				peer: inc.peer,
-				id: inc.id,
-				name,
+				peer: inc.peer.clone(),
+				id: inc.id.clone(),
+				name: name.clone(),
 				root,
 			};
 			Journal::create(&config.state_dir, head).map_err(|e| disk(&e))?
@@ -95,6 +109,33 @@ fn receive(
 		_ => {}
 	}
 	r
+}
+
+/// Something else has the file open for a moment (Windows: a virus scanner, the search index).
+/// Wait for it, up to two seconds.
+fn patient<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+	let mut wait = Duration::from_millis(10);
+	loop {
+		match f() {
+			Err(e) if wait < Duration::from_secs(1) && in_use(&e) => {
+				std::thread::sleep(wait);
+				wait *= 2;
+			}
+			r => return r,
+		}
+	}
+}
+
+fn in_use(e: &std::io::Error) -> bool {
+	// Access denied, sharing violation, delete pending.
+	cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 303))
+}
+
+/// Is only this file the trouble? The disk took its bytes, but the system does not let it have its
+/// name (permissions, a virus scanner that took it away).
+fn one_file(e: &std::io::Error) -> bool {
+	e.kind() == ErrorKind::PermissionDenied
+		|| (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 225 | 226)))
 }
 
 pub fn disk(e: &std::io::Error) -> Reason {
@@ -181,11 +222,13 @@ struct Saver {
 	rules: Rules,
 	/// Wanted files in the order they come, with where they start.
 	queue: VecDeque<(Entry, u64)>,
+	/// Bytes of their paths.
+	queued: usize,
 	current: Option<Current>,
 	numbers: Numbers,
 	free: Option<(Instant, u64)>,
-	/// What the sender counted, to refuse early what will not fit.
-	bytes_total: u64,
+	/// The last error was about one file only (see [`one_file`]).
+	one_file: bool,
 }
 
 impl Saver {
@@ -197,10 +240,11 @@ impl Saver {
 			journal,
 			config,
 			queue: VecDeque::new(),
+			queued: 0,
 			current: None,
 			numbers: Numbers::new(),
 			free: None,
-			bytes_total: 0,
+			one_file: false,
 		}
 	}
 
@@ -227,8 +271,14 @@ impl Saver {
 					Control::Totals { files, bytes, .. } => {
 						(report.status.files_total, report.status.bytes_total) =
 							(Some(files), Some(bytes));
-						self.bytes_total = bytes;
-						self.fits(bytes.saturating_sub(report.status.bytes))?;
+						// Refuse early what will not fit. What an earlier session saved counts,
+						// although the sender has not come to it yet.
+						let small = self.current.as_ref().filter(|c| c.entry.size <= BLOCK);
+						let there = self
+							.journal
+							.there()
+							.saturating_add(small.map_or(0, |c| c.at));
+						self.fits(bytes.saturating_sub(there))?;
 					}
 					Control::Entry(e) => {
 						if let Some(reply) = self.entry(e, report)? {
@@ -337,11 +387,16 @@ impl Saver {
 				r => r.map(|_| None),
 			};
 		}
-		if self.queue.len() >= AHEAD_MAX || i64::try_from(e.size).is_err() {
+		self.queued += e.path.len();
+		if self.queue.len() >= AHEAD_MAX
+			|| self.queued > AHEAD_BYTES
+			|| i64::try_from(e.size).is_err()
+		{
 			return Err(Reason::Protocol);
 		}
 		match self.dir(&names[..names.len() - 1], report) {
 			Err(Reason::BadName) => {
+				self.queued -= e.path.len();
 				report.problem(Problem {
 					path: e.path,
 					reason: Reason::BadName,
@@ -368,6 +423,7 @@ impl Saver {
 				if names.len() == 1 {
 					report.status.saved_as.get_or_insert(p);
 				}
+				self.queued -= e.path.len();
 				return Ok(Some(Control::Skip { problem: None }));
 			}
 		}
@@ -416,6 +472,7 @@ impl Saver {
 			return Err(Reason::Protocol);
 		}
 		let (entry, offered) = self.queue.pop_front().ok_or(Reason::Protocol)?;
+		self.queued -= entry.path.len();
 		// The sender may start over, but not anywhere else.
 		if from != 0 && from != offered {
 			return Err(Reason::Protocol);
@@ -436,7 +493,7 @@ impl Saver {
 			f.seek(SeekFrom::Start(from))?;
 			Ok(f)
 		};
-		let file = open().map_err(|e| disk(&e))?;
+		let file = patient(open).map_err(|e| disk(&e))?;
 		if from == 0 && entry.size > BLOCK {
 			self.journal.start_part(&entry).map_err(|e| disk(&e))?;
 		}
@@ -501,14 +558,12 @@ impl Saver {
 			.map(|c| c.entry.path.clone())
 			.unwrap_or_default();
 		match self.place(ok, report) {
-			// The disk does not take this name, or its path is too long: only this file is lost.
-			Err(Reason::BadName) => {
+			// The disk does not take this name, its path is too long, or the system keeps it from us:
+			// only this file is lost.
+			Err(reason) if reason == Reason::BadName || std::mem::take(&mut self.one_file) => {
 				let _ = std::fs::remove_file(self.journal.part_file());
 				let _ = std::fs::remove_file(self.journal.small_file());
-				report.problem(Problem {
-					path,
-					reason: Reason::BadName,
-				});
+				report.problem(Problem { path, reason });
 				Ok(())
 			}
 			r => r,
@@ -536,14 +591,18 @@ impl Saver {
 			let _ = c.file.set_modified(t);
 		}
 		#[cfg(unix)]
-		if e.exec {
+		if e.exec || self.config.file_mode.is_some() {
 			use std::os::unix::fs::PermissionsExt;
 			if let Ok(m) = c.file.metadata() {
 				let mode = m.permissions().mode() & 0o777;
 				// Whoever may read it may run it, as `chmod +x` does.
-				let _ = c.file.set_permissions(std::fs::Permissions::from_mode(
-					mode | ((mode & 0o444) >> 2),
-				));
+				let mode = self
+					.config
+					.file_mode
+					.unwrap_or(mode | ((mode & 0o444) >> 2));
+				let _ = c
+					.file
+					.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
 			}
 		}
 		if flushed {
@@ -566,18 +625,31 @@ impl Saver {
 		let ours = ours.filter(|p| {
 			p.parent() == Some(&folder) && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
 		});
+		let refused = std::cell::Cell::new(false);
+		let rename = |to: &Path| {
+			patient(|| std::fs::rename(&part, to)).inspect_err(|e| refused.set(one_file(e)))
+		};
 		let here = match ours {
 			Some(p) => {
-				std::fs::rename(&part, &p).map_err(|e| disk(&e))?;
+				let r = rename(&p);
+				self.one_file = refused.get();
+				r.map_err(|e| disk(&e))?;
 				self.journal
 					.add_file(&e, None, flushed)
 					.map_err(|e| disk(&e))?;
 				p
 			}
 			None => {
-				let here = free_name(&self.root, &parent, &plain, false, &mut self.numbers, |p| {
-					std::fs::rename(&part, p)
-				})?;
+				let here = free_name(
+					&self.root,
+					&parent,
+					&plain,
+					false,
+					&mut self.numbers,
+					rename,
+				);
+				self.one_file = refused.get();
+				let here = here?;
 				let expected = if parent.is_empty() {
 					plain
 				} else {
@@ -1001,6 +1073,78 @@ mod tests {
 		r.push(done());
 		assert_eq!(feed(&d, &id, r, |_| {}).0, End::Done);
 		assert_eq!(all_files(&d.join("target")), ["a"]);
+	}
+
+	#[test]
+	fn what_is_here_already_needs_no_room() {
+		let d = test_dir("rx-room");
+		let id = store::new_id();
+		let big = vec![7u8; 100_000];
+		feed(&d, &id, file("a", &big), |_| {});
+		// The sender counts faster than it comes to what is here.
+		let mut r = vec![c(Control::Totals {
+			files: 2,
+			bytes: 100_500,
+			done: true,
+		})];
+		r.extend(file("b", &[1; 500]));
+		r.push(done());
+		let little = |c: &mut Config| c.free_space = Arc::new(|_| Some(SPARE + 1000));
+		assert_eq!(feed(&d, &id, r.clone(), little).0, End::Done);
+		let (_, _, s) = feed(&d, &store::new_id(), r, little);
+		assert_eq!(s.state, State::Paused(Reason::NoSpace));
+	}
+
+	#[test]
+	fn a_finished_transfer_is_no_permission_for_more() {
+		let d = test_dir("rx-ended");
+		let id = store::new_id();
+		let with = |more: Vec<Record>| {
+			let mut r = file("a", b"x");
+			r.extend(more);
+			r.push(done());
+			r
+		};
+		assert_eq!(feed(&d, &id, with(vec![]), |_| {}).0, End::Done);
+		let no = |c: &mut Config| c.accept = super::super::accept_requested();
+		for _ in 0..2 {
+			let (end, got, _) = feed(&d, &id, with(file("b", b"y")), no);
+			assert_eq!((end, got), (End::Stopped(Reason::Refused), vec![]));
+			assert!(store::stored(&d.join("state")).is_empty());
+		}
+		// A sender that did not hear the last word finds everything here.
+		let mut again = with(vec![]);
+		again.drain(1..5);
+		let (end, got, _) = feed(&d, &id, again, |_| {});
+		assert_eq!(
+			(end, &got[1]),
+			(End::Done, &Control::Skip { problem: None })
+		);
+		assert_eq!(all_files(&d.join("target")), ["a"]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_file_the_system_refuses_is_left_out_alone_and_modes_are_set() {
+		use std::os::unix::fs::PermissionsExt;
+		let d = test_dir("rx-denied");
+		let id = store::new_id();
+		feed(&d, &id, vec![folder("g")], |_| {});
+		let g = d.join("target/g");
+		std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o555)).unwrap();
+		if std::fs::write(g.join("t"), b"").is_ok() {
+			return; // root
+		}
+		let mut r = file("g/x", b"1");
+		r.extend(file("b", b"2"));
+		r.push(done());
+		let (end, _, s) = feed(&d, &id, r, |c| c.file_mode = Some(0o755));
+		std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o755)).unwrap();
+		assert_eq!((end, s.files, s.problem_count), (End::Done, 1, 1));
+		assert_eq!(s.problems[0].reason, Reason::DiskError);
+		assert_eq!(all_files(&d.join("target")), ["b", "g/"]);
+		let mode = std::fs::metadata(d.join("target/b")).unwrap().permissions();
+		assert_eq!(mode.mode() & 0o777, 0o755);
 	}
 
 	#[test]

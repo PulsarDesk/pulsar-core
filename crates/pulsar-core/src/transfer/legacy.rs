@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc as std_mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,8 @@ const LATE: Duration = Duration::from_secs(3);
 const SILENT: Duration = Duration::from_secs(600);
 const OPEN_MAX: usize = 4096;
 const HANDLES: usize = 32;
+/// Bytes that may wait for a slow disk: nothing sends them again (what the apps kept before).
+const WAITING_MAX: usize = 64 * 1024 * 1024;
 
 /// Apart from the ids an app counts up from 1 for files it still sends by itself.
 static NEXT_ID: LazyLock<AtomicU32> =
@@ -114,10 +116,47 @@ fn send_all(
 	Ok(())
 }
 
-pub enum In {
-	Msg(DataMsg),
+enum In {
+	Msg(DataMsg, usize),
 	/// The user gave this one up.
 	Cancel(String),
+}
+
+/// The way to [`receive`]. Its thread ends with it.
+pub struct Input {
+	tx: std_mpsc::Sender<In>,
+	waiting: Arc<AtomicUsize>,
+}
+
+impl Input {
+	pub fn start(peer: String, config: Config, fetches: Fetches) -> Self {
+		let (tx, rx) = std_mpsc::channel();
+		let waiting = Arc::new(AtomicUsize::new(0));
+		let w = waiting.clone();
+		let _ = std::thread::Builder::new()
+			.name("xfer-old".into())
+			.spawn(move || receive(peer, config, fetches, rx, w));
+		Self { tx, waiting }
+	}
+
+	/// Never blocks. What does not fit is lost, and its file reported as incomplete.
+	pub fn msg(&self, m: DataMsg) {
+		// Small messages take room too.
+		let len = 256
+			+ match &m {
+				DataMsg::FileChunk { data, .. } => data.len(),
+				DataMsg::FileBegin { name, .. } => name.len(),
+				_ => 0,
+			};
+		if self.waiting.load(Relaxed) + len <= WAITING_MAX {
+			self.waiting.fetch_add(len, Relaxed);
+			let _ = self.tx.send(In::Msg(m, len));
+		}
+	}
+
+	pub fn cancel(&self, id: &str) {
+		let _ = self.tx.send(In::Cancel(id.into()));
+	}
 }
 
 /// A file asked for with `FsGet`: the next one of this name is it.
@@ -132,7 +171,13 @@ pub struct Fetch {
 pub type Fetches = Arc<Mutex<Vec<Fetch>>>;
 
 /// Save what an old peer sends, until the channel closes.
-pub fn receive(peer: String, config: Config, fetches: Fetches, input: std_mpsc::Receiver<In>) {
+fn receive(
+	peer: String,
+	config: Config,
+	fetches: Fetches,
+	input: std_mpsc::Receiver<In>,
+	waiting: Arc<AtomicUsize>,
+) {
 	let mut r = Receiver {
 		peer,
 		config,
@@ -143,7 +188,10 @@ pub fn receive(peer: String, config: Config, fetches: Fetches, input: std_mpsc::
 	};
 	loop {
 		match input.recv_timeout(Duration::from_millis(250)) {
-			Ok(In::Msg(m)) => r.on(m),
+			Ok(In::Msg(m, len)) => {
+				waiting.fetch_sub(len, Relaxed);
+				r.on(m);
+			}
 			Ok(In::Cancel(id)) => {
 				let ids: Vec<u32> = r
 					.open
@@ -243,7 +291,19 @@ impl Receiver {
 		if !(self.config.allowed)() {
 			let ids: Vec<u32> = self.open.keys().copied().collect();
 			ids.into_iter()
-				.for_each(|k| self.over(k, Err(Reason::Refused)));
+				.for_each(|k| self.over(k, Err(Reason::NoControl)));
+			// An old peer gets no answer from here and takes its file for sent: the app may tell it.
+			if let DataMsg::FileBegin { name, .. } = m {
+				let id = super::store::new_id();
+				Reporter::new(
+					self.config.clone(),
+					&id,
+					&self.peer,
+					false,
+					&plain_name(&name),
+				)
+				.set(State::Failed(Reason::NoControl));
+			}
 			return;
 		}
 		match m {
@@ -279,13 +339,7 @@ impl Receiver {
 	fn begin(&mut self, id: u32, sent: &str, size: u64, chunks: u32) {
 		// Another file with this id replaces the one before.
 		self.over(id, Err(Reason::Incomplete));
-		let name = sent.rsplit(['/', '\\']).next().unwrap_or(sent);
-		let name = paths::local_name(
-			name,
-			paths::Rules {
-				windows: cfg!(windows),
-			},
-		);
+		let name = plain_name(sent);
 		let fetch = {
 			let mut g = self.fetches.lock().unwrap();
 			let same = |f: &Fetch| f.path.rsplit(['/', '\\']).next() == Some(sent);
@@ -438,6 +492,12 @@ impl Receiver {
 			return;
 		};
 		drop(t.file.take());
+		#[cfg(unix)]
+		if let Some(mode) = self.config.file_mode {
+			use std::os::unix::fs::PermissionsExt;
+			let mode = std::fs::Permissions::from_mode(mode & 0o777);
+			let _ = std::fs::set_permissions(&t.part, mode);
+		}
 		let r = r.and_then(|()| {
 			free_name(&t.root, "", &t.name, false, &mut self.numbers, |p| {
 				std::fs::rename(&t.part, p)
@@ -455,6 +515,16 @@ impl Receiver {
 			}
 		}
 	}
+}
+
+fn plain_name(sent: &str) -> String {
+	let name = sent.rsplit(['/', '\\']).next().unwrap_or(sent);
+	paths::local_name(
+		name,
+		paths::Rules {
+			windows: cfg!(windows),
+		},
+	)
 }
 
 fn remove(p: &Path) {
@@ -572,5 +642,12 @@ mod tests {
 		g.r.config.allowed = Arc::new(|| false);
 		g.r.on(chunk(1, 0, b"abc"));
 		assert!(g.r.open.is_empty());
+		// Every file of a peer without control is told, the pieces of it are not.
+		let told = g.seen.lock().unwrap().len();
+		g.r.on(begin(4, "x/d.bin", 6, 2));
+		g.r.on(chunk(4, 0, b"abc"));
+		assert_eq!(g.last(), State::Failed(Reason::NoControl));
+		let seen = g.seen.lock().unwrap();
+		assert_eq!((seen.len(), &seen[told].name[..]), (told + 1, "d.bin"));
 	}
 }

@@ -4,6 +4,7 @@
 //! holds up the session. The queues between them and the network are bounded.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{mpsc as std_mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -175,7 +176,8 @@ impl Reporter {
 			let v =
 				(self.status.bytes.saturating_sub(self.mark.1) as f64 / dt.as_secs_f64()) as u64;
 			let old = self.status.bytes_per_s;
-			self.status.bytes_per_s = if old == 0 { v } else { (old * 2 + v) / 3 };
+			// (Of an outgoing copy the peer says how far it is: any number.)
+			self.status.bytes_per_s = if old == 0 { v } else { old / 3 * 2 + v / 3 };
 			self.mark = (Instant::now(), self.status.bytes);
 		}
 		self.tell();
@@ -208,14 +210,56 @@ impl Reporter {
 
 /// The transfers that run in this process, whatever session they belong to: after a quick
 /// reconnect the old session's worker may still hold the partial file.
-static RUNNING: LazyLock<Mutex<HashMap<String, Arc<Stop>>>> = LazyLock::new(Mutex::default);
+static RUNNING: LazyLock<Mutex<HashMap<Place, Arc<Stop>>>> = LazyLock::new(Mutex::default);
+
+/// Which transfer: the state folder (each role has its own), the peer, the id, and which end.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Place {
+	dir: PathBuf,
+	peer: String,
+	id: String,
+	outgoing: bool,
+}
 
 /// Holds the place of a running transfer.
-pub struct Claim(String);
+pub struct Claim(Place);
+
+/// End what runs with this peer, and wait until it has let go of its files.
+pub fn end_all(dir: &Path, peer: &str) {
+	let end = Instant::now() + Duration::from_secs(5);
+	loop {
+		let mut left = false;
+		for (_, stop) in RUNNING
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|(p, _)| p.dir == dir && p.peer == peer)
+		{
+			stop.stop(Reason::Cancelled);
+			left = true;
+		}
+		if !left || Instant::now() > end {
+			return;
+		}
+		std::thread::sleep(Duration::from_millis(10));
+	}
+}
 
 impl Claim {
 	/// Take over from an older session's worker: it is stopped and waited for.
-	pub fn take(key: String, stop: &Arc<Stop>) -> Result<Self, Reason> {
+	pub fn take(
+		dir: &Path,
+		peer: &str,
+		id: &str,
+		outgoing: bool,
+		stop: &Arc<Stop>,
+	) -> Result<Self, Reason> {
+		let key = Place {
+			dir: dir.into(),
+			peer: peer.into(),
+			id: id.into(),
+			outgoing,
+		};
 		let end = Instant::now() + Duration::from_secs(20);
 		loop {
 			{

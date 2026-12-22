@@ -203,7 +203,7 @@ async fn a_folder_arrives_whole_both_ways() {
 	std::os::unix::fs::symlink("/etc/passwd", r.c.src().join("Game/link")).unwrap();
 
 	let up = r.up().send(vec![Source::path(r.c.src().join("Game"))], "");
-	let down = r.up().fetch("Game", r.c.saved());
+	let down = r.up().fetch("Game", true, r.c.saved());
 	r.done(&up, LONG).await;
 	r.done(&down, LONG).await;
 	std::fs::remove_file(r.c.src().join("Game/link")).unwrap();
@@ -370,7 +370,7 @@ async fn a_restarted_app_goes_on() {
 	for i in 0..50 {
 		r.h.file(&format!("Game/0/{i}"), 100 + i);
 	}
-	let id = r.up().fetch("Game", r.c.saved());
+	let id = r.up().fetch("Game", true, r.c.saved());
 	until("a part", SOON, || r.c.bytes(&id) > 10_000_000).await;
 	drop(r.client);
 	until("the workers are out", SOON, || {
@@ -457,12 +457,17 @@ async fn an_old_host() {
 	.await;
 
 	// Asked for with the old message; it may refuse.
-	let got = t.fetch("docs/shared.bin", c.dir.join("into"));
+	let got = t.fetch("docs/shared.bin", false, c.dir.join("into"));
 	until("fetched", SOON, || c.is(&got, State::Done)).await;
 	assert!(std::fs::read(c.dir.join("into/shared.bin")).unwrap() == shared);
-	let none = t.fetch("docs/secret", c.dir.join("into"));
+	let none = t.fetch("docs/secret", false, c.dir.join("into"));
 	until("told", SOON, || {
 		c.is(&none, State::Failed(Reason::NotFound))
+	})
+	.await;
+	let folder = t.fetch("docs", true, c.dir.join("into"));
+	until("said so", SOON, || {
+		c.is(&folder, State::Failed(Reason::PeerTooOld))
 	})
 	.await;
 
@@ -535,7 +540,7 @@ async fn losing_control_stops_it_at_once() {
 	r.c.file("a.bin", 20_000_000);
 	r.h.file("b.bin", 20_000_000);
 	let up = r.up().send(vec![Source::path(r.c.src().join("a.bin"))], "");
-	let down = r.up().fetch("b.bin", r.c.saved());
+	let down = r.up().fetch("b.bin", false, r.c.saved());
 	until("both run", SOON, || {
 		r.h.bytes(&up) > 500_000 && r.c.bytes(&down) > 500_000
 	})
@@ -549,7 +554,7 @@ async fn losing_control_stops_it_at_once() {
 	})
 	.await;
 	let at = (r.h.bytes(&up), r.c.bytes(&down));
-	let blocked = r.up().fetch("b.bin", r.c.dir.join("other"));
+	let blocked = r.up().fetch("b.bin", false, r.c.dir.join("other"));
 	until("refused", SOON, || r.c.is(&blocked, why)).await;
 	r.up().resume(&up);
 	secs(2).await;
@@ -612,6 +617,64 @@ async fn pause_resume_and_cancel_from_either_side() {
 	.await;
 	assert!(stored(&r.c.config.state_dir).is_empty());
 	assert!(!tree(&r.h.saved()).keys().any(|k| k.contains(".pulsar-")));
+}
+
+/// A download is paused and continued on the side that only serves it; then both sides say "go on"
+/// at the same moment.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_serving_side_and_both_at_once_go_on() {
+	let r = rig("served", 685).await;
+	r.pair.impair(Link::delay_ms(20).rate(40_000, 100));
+	r.h.file("Game/b.bin", 40_000_000);
+	let id = r.up().fetch("Game", true, r.c.saved());
+	let paused = State::Paused(Reason::Paused);
+	for both in [false, true, true] {
+		let at = r.c.bytes(&id);
+		until("it runs", SOON, || r.c.bytes(&id) > at + 2_000_000).await;
+		r.down().pause(&id);
+		until("paused", SOON, || {
+			r.h.is(&id, paused) && r.c.is(&id, paused)
+		})
+		.await;
+		if both {
+			r.up().resume(&id);
+		}
+		r.down().resume(&id);
+	}
+	r.pair.impair(Link::delay_ms(5));
+	r.done(&id, LONG).await;
+	assert_same(&r.h.src(), &r.c.saved());
+	assert!(stored(&r.c.config.state_dir).is_empty() && stored(&r.h.config.state_dir).is_empty());
+}
+
+/// The disk with the source goes away in the middle: the copy stands still instead of leaving out
+/// all the rest, and goes on when the disk is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_is_unplugged() {
+	let r = rig("unplugged", 686).await;
+	r.pair.impair(Link::delay_ms(5).rate(40_000, 100));
+	for i in 0..40 {
+		r.c.file(&format!("usb/Game/{i}.bin"), 1_000_000 + i);
+	}
+	let (usb, away) = (r.c.src().join("usb"), r.c.dir.join("away"));
+	let id = r.up().send(vec![Source::path(usb.join("Game"))], "");
+	until("it runs", SOON, || r.h.bytes(&id) > 3_000_000).await;
+	std::fs::rename(&usb, &away).unwrap();
+	let why = State::Paused(Reason::Unreadable);
+	until("both know", SOON, || r.c.is(&id, why) && r.h.is(&id, why)).await;
+	assert_eq!(
+		stored(&r.c.config.state_dir)[0].reason,
+		Some(Reason::Unreadable)
+	);
+	r.up().resume(&id);
+	secs(1).await;
+	assert!(r.c.is(&id, why), "still not there");
+	std::fs::rename(&away, &usb).unwrap();
+	r.pair.impair(Link::delay_ms(5));
+	r.up().resume(&id);
+	r.done(&id, LONG).await;
+	assert_same(&usb, &r.h.saved());
+	assert_eq!(r.c.status(&id).unwrap().problem_count, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -749,7 +812,9 @@ async fn refusals_are_told() {
 		h.accept = transfer::accept_requested()
 	})
 	.await;
-	let id = r.up().fetch("../../etc/passwd-not-there", r.c.saved());
+	let id = r
+		.up()
+		.fetch("../../etc/passwd-not-there", false, r.c.saved());
 	until("not found", SOON, || {
 		r.c.is(&id, State::Failed(Reason::NotFound))
 	})

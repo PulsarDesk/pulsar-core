@@ -70,6 +70,8 @@ struct Walk {
 	/// Names still to visit, per level: (path, path over there).
 	levels: Vec<std::vec::IntoIter<(PathBuf, String)>>,
 	links: u64,
+	/// A folder whose listing broke off: told after the folder itself.
+	cut: Option<Problem>,
 }
 
 impl Walk {
@@ -94,10 +96,14 @@ impl Walk {
 			filter: None,
 			levels: Vec::new(),
 			links: 0,
+			cut: None,
 		}
 	}
 
 	fn next(&mut self) -> Option<Step> {
+		if let Some(p) = self.cut.take() {
+			return Some(Step::Problem(p));
+		}
 		loop {
 			let (path, rel, top) = match self.levels.last_mut() {
 				Some(l) => match l.next() {
@@ -136,7 +142,19 @@ impl Walk {
 				let Ok(list) = std::fs::read_dir(&path) else {
 					return problem(Reason::Unreadable);
 				};
-				let mut names: Vec<_> = list.flatten().map(|e| e.file_name()).collect();
+				let mut names = Vec::new();
+				for e in list {
+					match e {
+						Ok(e) => names.push(e.file_name()),
+						Err(_) => {
+							self.cut = Some(Problem {
+								path: rel.clone(),
+								reason: Reason::Unreadable,
+							});
+							break;
+						}
+					}
+				}
 				names.sort();
 				let below = names
 					.into_iter()
@@ -255,11 +273,19 @@ pub struct Outgoing {
 	pub name: String,
 	pub dest: String,
 	pub sources: Vec<Source>,
+	/// It ran before, so its source was there once.
+	pub begun: bool,
 }
 
 pub fn run(mut port: Port, out: Outgoing, config: Config) -> End {
+	let dir = config.state_dir.clone();
 	let mut report = Reporter::new(config, &out.id, &out.peer, true, &out.name);
-	let r = send(&mut port, out, &mut report);
+	// Held until the last report: the worker that takes over reports after it.
+	let claim = Claim::take(&dir, &out.peer, &out.id, true, &port.stop);
+	let r = match &claim {
+		Ok(_) => send(&mut port, out, &mut report),
+		Err(why) => Err(*why),
+	};
 	let r = r.map_err(|why| if port.stop.on() { port.stop.why() } else { why });
 	report.finish(r)
 }
@@ -277,17 +303,23 @@ struct Reader<'a> {
 	again: Vec<Found>,
 	count: Counting,
 	told_total: (u64, bool),
+	/// What the user picked, as far as it was there at the start.
+	roots: Vec<PathBuf>,
 	complete: bool,
 }
 
 fn send(port: &mut Port, out: Outgoing, report: &mut Reporter) -> Result<(), Reason> {
-	let _claim = Claim::take(format!("out-{}-{}", out.peer, out.id), &port.stop)?;
 	if out
 		.sources
 		.iter()
 		.all(|s| std::fs::metadata(&s.path).is_err())
 	{
-		return Err(Reason::NotFound);
+		// A disk that is not plugged in just now must not end a copy that is half done.
+		return Err(if out.begun {
+			Reason::Unreadable
+		} else {
+			Reason::NotFound
+		});
 	}
 	let folder = out.sources.len() > 1 || out.sources[0].path.is_dir();
 	port.control(Control::Offer {
@@ -305,6 +337,9 @@ fn send(port: &mut Port, out: Outgoing, report: &mut Reporter) -> Result<(), Rea
 	}
 	report.set(State::Running);
 	let count = Counting::start(out.sources.clone());
+	let there = |p: &PathBuf| std::fs::metadata(p).is_ok();
+	let roots = out.sources.iter().map(|s| s.path.clone()).filter(there);
+	let roots = roots.collect();
 	let mut r = Reader {
 		port,
 		report,
@@ -315,6 +350,7 @@ fn send(port: &mut Port, out: Outgoing, report: &mut Reporter) -> Result<(), Rea
 		again: Vec::new(),
 		count,
 		told_total: (0, false),
+		roots,
 		complete: false,
 	};
 	r.work()
@@ -372,6 +408,12 @@ impl Reader<'_> {
 	}
 
 	fn problem(&mut self, path: String, reason: Reason) -> Result<(), Reason> {
+		// Not this file but the disk it is on went away: stand still, or all the rest would be left
+		// out one by one and the copy end as done.
+		if reason == Reason::Unreadable && self.roots.iter().any(|r| std::fs::metadata(r).is_err())
+		{
+			return Err(reason);
+		}
 		let p = Problem { path, reason };
 		self.report.problem(p.clone());
 		self.port.control(Control::Problem(p))

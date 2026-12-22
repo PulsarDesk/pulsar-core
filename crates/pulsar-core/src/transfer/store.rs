@@ -69,6 +69,8 @@ pub enum What {
 	Fetch {
 		path: String,
 		into: PathBuf,
+		#[serde(default)]
+		folder: bool,
 	},
 }
 
@@ -81,9 +83,15 @@ pub struct Job {
 	pub what: What,
 	#[serde(default)]
 	pub paused: bool,
+	/// Why it stands still, when `paused`.
+	#[serde(default)]
+	pub why: Option<super::Reason>,
 	/// Given up; the peer has not been told yet.
 	#[serde(default)]
 	pub dropped: bool,
+	/// It ran before: the peer knows this protocol, and the source was there.
+	#[serde(default)]
+	pub begun: bool,
 	pub at: u64,
 }
 
@@ -95,7 +103,9 @@ impl Job {
 			name,
 			what,
 			paused: false,
+			why: None,
 			dropped: false,
+			begun: false,
 			at: now(),
 		}
 	}
@@ -130,6 +140,10 @@ impl Job {
 		let mut v: Vec<Job> = names(dir)
 			.filter_map(|n| Self::load(dir, n.strip_prefix("job-")?.strip_suffix(".json")?))
 			.filter(|j| valid_id(&j.id) && peer.is_none_or(|p| p == j.peer))
+			.filter(|j| match &j.what {
+				What::Send { sources, .. } => !sources.iter().any(|s| is_descriptor(&s.0)),
+				What::Fetch { .. } => true,
+			})
 			.collect();
 		v.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
 		v
@@ -213,13 +227,14 @@ pub struct Part {
 pub struct Record {
 	pub head: Head,
 	pub dirs: HashMap<String, String>,
-	/// By path hash: signature and size (`u64::MAX`: there, but not to be trusted).
+	/// By path hash: signature (0: ours, but not to be trusted) and size.
 	pub saved: HashMap<u64, (u64, u64)>,
 	pub named: HashMap<u64, String>,
 	pub part: Part,
 	file: File,
 	path: PathBuf,
 	timed: u64,
+	ended: bool,
 }
 
 fn key(peer: &str, id: &str) -> String {
@@ -254,6 +269,7 @@ impl Record {
 			file,
 			path,
 			timed: 0,
+			ended: false,
 		};
 		r.line(&Line::Head(head))?;
 		r.line(&Line::Run(*RUN))?;
@@ -270,7 +286,7 @@ impl Record {
 		let path = log_path(dir, &key);
 		let mut head = None;
 		let (mut dirs, mut saved, mut named) = (HashMap::new(), HashMap::new(), HashMap::new());
-		let (mut run, mut time) = (0, 0);
+		let (mut run, mut time, mut ended) = (0, 0, false);
 		// Of the partial file: signature, blocks (end, checksum), how many of them are flushed.
 		let (mut of, mut blocks, mut synced) = (0, Vec::<(u64, String)>::new(), 0);
 		let mut recent: Vec<(u64, u64)> = Vec::new();
@@ -284,9 +300,12 @@ impl Record {
 				Line::Run(r) => run = r,
 				Line::Time(t) => time = t,
 				Line::Dir(sent, here) => {
+					ended = false;
 					dirs.insert(sent, here);
 				}
 				Line::Saved(path, sig, size, flushed) => {
+					// (A doubt noted below is no new file.)
+					ended &= sig == 0;
 					saved.insert(path, (sig, size));
 					if !flushed {
 						recent.push((path, time));
@@ -295,26 +314,33 @@ impl Record {
 				Line::Named(path, here) => {
 					named.insert(path, here);
 				}
-				Line::Part(sig) => (of, blocks, synced) = (sig, Vec::new(), 0),
+				Line::Part(sig) => (of, blocks, synced, ended) = (sig, Vec::new(), 0, false),
 				Line::Block(to, sum) => blocks.push((to, sum)),
 				Line::Synced => synced = blocks.len(),
-				Line::End => {}
+				Line::End => ended = true,
 			}
 		}
 		let head: Head = head?;
 		if head.peer != peer || head.id != id {
 			return None;
 		}
+		let mut doubted = Vec::new();
 		if run != *RUN {
 			for (path, at) in recent {
 				if at + FLUSHED_AFTER >= time {
 					// Still ours, so its next copy replaces it, but matching no offered file.
-					saved.insert(path, (0, u64::MAX));
+					if let Some(s) = saved.get_mut(&path) {
+						s.0 = 0;
+						doubted.push((path, s.1));
+					}
 				}
 			}
-			let good = check_blocks(&part_path(&head.root, &key), &blocks, synced);
-			blocks.truncate(good);
+		} else {
+			// This run wrote them, so only their being there is in question.
+			synced = blocks.len();
 		}
+		let good = check_blocks(&part_path(&head.root, &key), &blocks, synced);
+		blocks.truncate(good);
 		let part = blocks
 			.pop()
 			.map(|(upto, tail)| Part { of, upto, tail })
@@ -329,9 +355,14 @@ impl Record {
 			file,
 			path,
 			timed: 0,
+			ended,
 		};
 		// The torn line, if any, ends here.
 		r.file.write_all(b"\n").ok()?;
+		// Noted, or the next run would trust them: the time in the journal goes on.
+		for (path, size) in doubted {
+			r.line(&Line::Saved(path, 0, size, true)).ok()?;
+		}
 		r.line(&Line::Run(*RUN)).ok()?;
 		Some(r)
 	}
@@ -347,6 +378,17 @@ impl Record {
 		out.extend(serde_json::to_vec(l)?);
 		out.push(b'\n');
 		self.file.write_all(&out)
+	}
+
+	/// Was it complete, and nothing new came since?
+	pub fn ended(&self) -> bool {
+		self.ended
+	}
+
+	/// Bytes of this transfer that are on the disk already: saved files, and the partial one.
+	pub fn there(&self) -> u64 {
+		let saved = self.saved.values().map(|s| s.1);
+		saved.fold(self.part.upto, u64::saturating_add)
 	}
 
 	pub fn part_file(&self) -> PathBuf {
@@ -479,8 +521,9 @@ pub struct Stored {
 	/// This device sends.
 	pub outgoing: bool,
 	pub name: String,
-	/// Paused by the user: it does not go on by itself.
+	/// It does not go on by itself, and why.
 	pub paused: bool,
+	pub reason: Option<super::Reason>,
 }
 
 /// The unfinished transfers kept in a [`Config::state_dir`](super::Config::state_dir).
@@ -494,6 +537,7 @@ pub fn stored(state_dir: &Path) -> Vec<Stored> {
 			peer: j.peer,
 			name: j.name,
 			paused: j.paused,
+			reason: j.why.filter(|_| j.paused),
 		})
 		.collect();
 	for (h, ended) in logs(state_dir).iter().filter_map(|l| head_of(l)) {
@@ -504,6 +548,7 @@ pub fn stored(state_dir: &Path) -> Vec<Stored> {
 				outgoing: false,
 				name: h.name,
 				paused: false,
+				reason: None,
 			});
 		}
 	}
@@ -519,6 +564,17 @@ fn delete_log(log: &Path) {
 	let _ = std::fs::remove_file(log);
 }
 
+/// A path that names an open file of this process: later, or in the next run, that number is
+/// another file.
+pub fn is_descriptor(p: &Path) -> bool {
+	p.starts_with("/proc") || p.starts_with("/dev/fd")
+}
+
+/// Is there an unfinished journal of `peer`'s transfer `id`?
+pub fn started(state_dir: &Path, peer: &str, id: &str) -> bool {
+	head_of(&log_path(state_dir, &key(peer, id))).is_some_and(|(_, ended)| !ended)
+}
+
 /// Give up an unfinished transfer without a connection. The files that are complete stay. The
 /// other side is told when it is connected next.
 pub fn discard(state_dir: &Path, peer: &str, id: &str) {
@@ -529,10 +585,12 @@ pub fn discard(state_dir: &Path, peer: &str, id: &str) {
 	delete_log(&log_path(state_dir, &key(peer, id)));
 }
 
-/// A pairing was removed: nothing of that device goes on any more. Call it next to closing its
-/// sessions.
+/// A pairing was removed: nothing of that device goes on any more. Call it once its sessions are
+/// closed or have lost control ([`Config::allowed`](super::Config::allowed)). What still runs is
+/// ended first; that takes a moment.
 pub fn forget_peer(state_dir: &Path, pubkey: &[u8; 32]) {
 	let peer = hex(pubkey);
+	super::work::end_all(state_dir, &peer);
 	for j in Job::all(state_dir, Some(&peer)) {
 		Job::remove(state_dir, &j.id);
 	}
@@ -662,12 +720,23 @@ mod tests {
 			r.part.tail,
 			hex(&Sha256::digest(&data[BLOCK as usize..2 * BLOCK as usize]))
 		);
-		assert!(
-			r.saved[&path_hash("a/big")].1 == 9 && r.saved[&path_hash("a/small")].1 == u64::MAX
-		);
+		assert!(r.saved[&path_hash("a/big")].1 == 9 && r.saved[&path_hash("a/small")] == (0, 1));
+		assert_eq!(r.there(), 2 * BLOCK + 10);
 
-		// The partial file is gone.
+		// The doubt outlives a second restart, long after.
+		let log = r.path.clone();
+		let h = restart(r);
+		let mut f = File::options().append(true).open(&log).unwrap();
+		writeln!(f, "{{\"t\":{}}}", now() + 1000).unwrap();
+		drop(f);
+		let r = Record::load(&d, "aa", &h.id).unwrap();
+		assert_eq!(r.saved[&path_hash("a/small")].0, 0);
+
+		// The partial file is gone, also while the app runs.
 		std::fs::remove_file(&part).unwrap();
+		drop(r);
+		let r = Record::load(&d, "aa", &h.id).unwrap();
+		assert_eq!(r.part, Part::default());
 		let h = restart(r);
 		assert_eq!(Record::load(&d, "aa", &h.id).unwrap().part, Part::default());
 	}
