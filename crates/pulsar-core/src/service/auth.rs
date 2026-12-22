@@ -54,15 +54,35 @@ async fn send_attempt(session: &mut Session, password: &str) -> Result<(), ConnE
 	session.send(&msg).await
 }
 
+/// A host that asks for a password this long, and does not reply to the one it was offered (four
+/// copies by then), means it: a host may ask without checking when it has no password to check.
+const ASKED_AGAIN: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// Client: the host's next message, with the PAKE reply answered here. A verdict ends the
 /// repeats of the attempt. `None` = the session closed.
 async fn recv_reply(session: &mut Session) -> Result<Option<Option<Msg>>, ConnError> {
+	// Since when the host asks for a password although one is offered.
+	let mut asked: Option<tokio::time::Instant> = None;
 	loop {
-		let Some(bytes) = session.recv().await else {
+		let bytes = match asked {
+			None => session.recv().await,
+			Some(at) => match tokio::time::timeout_at(at + ASKED_AGAIN, session.recv()).await {
+				Ok(b) => b,
+				Err(_) => {
+					session.pake_client = None;
+					session.resend.stop();
+					return Ok(Some(Some(Msg::NeedPassword)));
+				}
+			},
+		};
+		let Some(bytes) = bytes else {
 			return Ok(None);
 		};
 		match dec(&bytes) {
-			Some(Msg::AuthPakeReply(r)) => pake::client_on_reply(session, r).await?,
+			Some(Msg::AuthPakeReply(r)) => {
+				asked = None;
+				pake::client_on_reply(session, r).await?
+			}
 			m => {
 				if matches!(m, Some(Msg::NeedPassword)) {
 					// A host replies to a password offer first, and gives up on that only after
@@ -74,6 +94,9 @@ async fn recv_reply(session: &mut Session) -> Result<Option<Option<Msg>>, ConnEr
 							.as_ref()
 							.is_some_and(|a| a.since.elapsed() < pake::CONFIRM_TIMEOUT);
 					if session.resend.is_extra_ask(offered) {
+						if offered {
+							asked.get_or_insert_with(tokio::time::Instant::now);
+						}
 						continue;
 					}
 				}

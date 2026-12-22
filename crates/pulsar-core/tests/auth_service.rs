@@ -74,3 +74,29 @@ async fn host_prompts_then_accepts_correct_password() {
 		"correct password must be accepted"
 	);
 }
+
+/// A host that has no password to check may ask for one again without replying to the offer. The
+/// client must not wait for that reply for ever.
+#[tokio::test]
+async fn a_host_that_only_asks_again_is_believed() {
+	let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let relay_addr: SocketAddr = relay.local_addr().unwrap();
+	tokio::spawn(relay.run());
+	let bind = || Node::bind(LOCAL.parse().unwrap(), relay_addr, NetworkMode::Auto);
+	let (host, client) = (bind().await.unwrap(), bind().await.unwrap());
+	host.register().await.unwrap();
+	client.register().await.unwrap();
+	let host_id = host.self_id().await.unwrap();
+	tokio::spawn(async move {
+		let mut session = host.next_incoming().await.unwrap();
+		while recv_auth(&mut session).await.is_some() {
+			let _ = need_password(&mut session).await;
+		}
+	});
+	let mut s = client.connect(host_id).await.unwrap();
+	let v = timeout(Duration::from_secs(12), authenticate(&mut s, "sezam"))
+		.await
+		.expect("it must not wait for ever")
+		.unwrap();
+	assert_eq!(v, AuthOutcome::NeedPassword);
+}
