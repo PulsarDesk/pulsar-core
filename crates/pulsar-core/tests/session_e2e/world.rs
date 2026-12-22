@@ -16,13 +16,13 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use pulsar_core::{Identity, NetworkMode, Node};
 use pulsar_relay::{Limits, Relay};
 use tokio::net::UdpSocket;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tokio::task::JoinHandle;
 
 /// One end of a link.
@@ -176,10 +176,18 @@ struct Shared {
 	wake: Notify,
 }
 
+/// How many worlds run at once: one per two cores. A session encrypts, repairs and verifies
+/// thousands of packets a second in a debug build; with every test of the suite running at once,
+/// a small CI runner starves them all, and the media stutters for want of CPU.
+static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+	Semaphore::new(std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1)))
+});
+
 /// See the module docs. Dropping it stops the relay and every socket task.
 pub struct World {
 	shared: Arc<Shared>,
 	tasks: Vec<JoinHandle<()>>,
+	_slot: SemaphorePermit<'static>,
 }
 
 async fn loopback() -> Arc<UdpSocket> {
@@ -196,6 +204,7 @@ impl World {
 	}
 
 	pub async fn with_limits(seed: u64, limits: Limits) -> Self {
+		let slot = SLOTS.acquire().await.expect("never closed");
 		let relay = Relay::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.expect("bind the relay")
@@ -224,7 +233,11 @@ impl World {
 		}));
 		let s = shared.clone();
 		tasks.push(tokio::spawn(async move { s.deliver().await }));
-		Self { shared, tasks }
+		Self {
+			shared,
+			tasks,
+			_slot: slot,
+		}
 	}
 
 	/// A node behind its own NAT, registered with the relay.
