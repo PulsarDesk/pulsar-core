@@ -314,6 +314,40 @@ pub fn needs_packetizer(desc: &str) -> bool {
 	desc.contains(AV1_TU_CAPS)
 }
 
+/// Name of the sink that hands raw NV12 frames to the app's own encoder
+/// (`capture::FrameEncoder`).
+pub const FRAME_SINK_NAME: &str = "psink";
+
+/// `videoconvert` to [`ENCODER_INPUT_CAPS`] on every core, then a CPU scale to `size` (made even)
+/// when one is given. Ends without a trailing `!`.
+fn cpu_convert(size: Option<(u32, u32)>) -> String {
+	match size.map(even_size) {
+		None => format!("videoconvert n-threads=0 ! {ENCODER_INPUT_CAPS}"),
+		Some((w, h)) => format!(
+			"videoconvert n-threads=0 ! videoscale n-threads=0 \
+			 ! {ENCODER_INPUT_CAPS},width={w},height={h},pixel-aspect-ratio=1/1"
+		),
+	}
+}
+
+fn even_size((w, h): (u32, u32)) -> (u32, u32) {
+	(w.max(2) & !1, h.max(2) & !1)
+}
+
+/// The raw-frame sink of the app's own encoder.
+fn frame_sink() -> String {
+	format!("fakesink name={FRAME_SINK_NAME} sync=false signal-handoffs=true")
+}
+
+/// `fragment` with the Rockchip encoder scaling its input to `size` itself (mppenc's `width` /
+/// `height`: the RGA blitter that converts the BGRx frame anyway also scales it). `None` for any
+/// other encoder.
+fn mpp_scaled(fragment: &str, size: (u32, u32)) -> Option<String> {
+	let (w, h) = even_size(size);
+	let (name, rest) = fragment.split_once(" name=venc")?;
+	name.starts_with("mpph26").then(|| format!("{name} name=venc width={w} height={h}{rest}"))
+}
+
 /// The sink a stream pipeline ends in: RTP to `ip:port`, or the access-unit handoff.
 fn stream_sink(fragment: &str, ip: &str, port: u16) -> String {
 	if needs_packetizer(fragment) {
@@ -445,6 +479,23 @@ pub fn wayland_pipeline_conv(
 	)
 }
 
+/// The Wayland capture for the app's own encoder (`capture::start_full`): the cast as NV12
+/// frames, a window cast (`size`) scaled into its fixed box as in [`wayland_pipeline_sized`].
+pub(crate) fn wayland_frames_pipeline(fd: i32, node_id: u32, size: Option<(u32, u32)>) -> String {
+	let scale = size.map(even_size).map_or_else(String::new, |(w, h)| {
+		format!(" ! videoscale n-threads=0 add-borders=true ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1")
+	});
+	// Older pipewiresrc defaults to eight buffers; newer KWin can offer fewer.
+	// Allow allocation to negotiate instead of failing when those ranges do not overlap.
+	format!(
+		"pipewiresrc fd={fd} path={node_id} min-buffers=1 do-timestamp=true keepalive-time=1000 \
+		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
+		 ! videoconvert n-threads=0 ! {ENCODER_INPUT_CAPS}{scale} \
+		 ! {}",
+		frame_sink()
+	)
+}
+
 /// Full X11 pipeline (`ximagesrc`): for X11 hosts whose HW encoder lives in gst
 /// (Orange Pi 5 MPP). `use-damage=0` = full frames at a steady rate (damage events
 /// would starve the encoder on a static desktop).
@@ -464,7 +515,57 @@ pub fn x11_pipeline(
 	direct_bgrx: bool,
 	region: Option<(i32, i32, u32, u32)>,
 ) -> String {
+	x11_pipeline_sized(display, fps, fragment, ip, port, direct_bgrx, region, None)
+}
+
+/// [`x11_pipeline`] with an optional output size: `Some((w, h))` = the stream is scaled to
+/// exactly that (made even; the caller keeps the monitor's aspect), `None` = the monitor's own
+/// size. With `direct_bgrx` the Rockchip encoder scales on the RGA blitter, else the CPU does.
+#[allow(clippy::too_many_arguments)]
+pub fn x11_pipeline_sized(
+	display: &str,
+	fps: u32,
+	fragment: &str,
+	ip: &str,
+	port: u16,
+	direct_bgrx: bool,
+	region: Option<(i32, i32, u32, u32)>,
+	size: Option<(u32, u32)>,
+) -> String {
 	let sink = stream_sink(fragment, ip, port);
+	let scaled = size.map(|s| mpp_scaled(fragment, s));
+	// Direct BGRx only where nothing has to scale it, or the encoder does that itself.
+	let direct = direct_bgrx && !matches!(scaled, Some(None));
+	let fragment = scaled.flatten().filter(|_| direct).unwrap_or_else(|| fragment.to_string());
+	format!("{} ! {fragment} ! {sink}", x11_screen_source(display, fps, direct, region, size))
+}
+
+/// The X11 capture for the app's own encoder (`capture::start_frames`): one window (`xid`) or the
+/// screen (`region` = one monitor of several), as NV12 frames of `size` (`None` = its own size)
+/// at a steady `fps`.
+pub fn x11_frames_pipeline(
+	display: &str,
+	fps: u32,
+	xid: Option<u64>,
+	region: Option<(i32, i32, u32, u32)>,
+	size: Option<(u32, u32)>,
+) -> String {
+	let source = match xid {
+		Some(xid) => x11_window_source(display, xid, fps, size),
+		None => x11_screen_source(display, fps, false, region, size),
+	};
+	format!("{source} ! {}", frame_sink())
+}
+
+/// `ximagesrc` on the screen up to the encoder's input: native BGRx (`direct`) or CPU-converted
+/// NV12, scaled to `size` when one is given.
+fn x11_screen_source(
+	display: &str,
+	fps: u32,
+	direct: bool,
+	region: Option<(i32, i32, u32, u32)>,
+	size: Option<(u32, u32)>,
+) -> String {
 	let fps = fps.max(1);
 	// Multi-monitor: ximagesrc captures the whole X root by default; constrain it to the
 	// selected monitor's rectangle with startx/starty/endx/endy (inclusive end coords).
@@ -478,16 +579,17 @@ pub fn x11_pipeline(
 	};
 	// Both variants keep the leaky queue right after capture, so stale frames drop
 	// BEFORE any further work when the encoder can't keep up (bounded latency).
-	let convert = if direct_bgrx {
+	let convert = if direct {
 		format!(
 			"! video/x-raw,format=BGRx,framerate={fps}/1 \
-			 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 "
+			 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0"
 		)
 	} else {
 		format!(
 			"! video/x-raw,framerate={fps}/1 \
 			 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
-			 ! videoconvert n-threads=0 ! {ENCODER_INPUT_CAPS} "
+			 ! {}",
+			cpu_convert(size)
 		)
 	};
 	// `PULSAR_DAMAGE=1` (opt-in, DEFAULT OFF): switch ximagesrc to damage-event capture
@@ -505,9 +607,19 @@ pub fn x11_pipeline(
 	};
 	format!(
 		"ximagesrc display-name={display}{region} use-damage={damage} show-pointer=true \
-		 {rate}{convert}\
-		 ! {fragment} \
-		 ! {sink}"
+		 {rate}{convert}"
+	)
+}
+
+/// `ximagesrc` on one window up to the encoder's NV12 input, scaled to `size`.
+fn x11_window_source(display: &str, xid: u64, fps: u32, size: Option<(u32, u32)>) -> String {
+	format!(
+		"ximagesrc display-name={display} xid={xid} use-damage=0 show-pointer=true \
+		 ! video/x-raw,framerate={}/1 \
+		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
+		 ! {}",
+		fps.max(1),
+		cpu_convert(size)
 	)
 }
 
@@ -520,22 +632,13 @@ pub fn x11_window_pipeline(
 	display: &str,
 	xid: u64,
 	fps: u32,
-	(width, height): (u32, u32),
+	size: (u32, u32),
 	fragment: &str,
 	ip: &str,
 	port: u16,
 ) -> String {
-	let fps = fps.max(1);
 	let sink = stream_sink(fragment, ip, port);
-	let (w, h) = ((width.max(2)) & !1, (height.max(2)) & !1);
-	format!(
-		"ximagesrc display-name={display} xid={xid} use-damage=0 show-pointer=true \
-		 ! video/x-raw,framerate={fps}/1 \
-		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
-		 ! videoconvert n-threads=0 ! videoscale n-threads=0 ! {ENCODER_INPUT_CAPS},width={w},height={h},pixel-aspect-ratio=1/1 \
-		 ! {fragment} \
-		 ! {sink}"
-	)
+	format!("{} ! {fragment} ! {sink}", x11_window_source(display, xid, fps, Some(size)))
 }
 
 /// Full KMS (DRM scanout) pipeline: ZERO-COPY capture for game streaming on

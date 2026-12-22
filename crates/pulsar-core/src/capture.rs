@@ -27,6 +27,7 @@
 //! runs a complete `ximagesrc ! … ! encoder ! udpsink` description (the RK3588 / Orange Pi
 //! MPP host, whose encoder exists only as a GStreamer element), so its bitrate steps,
 //! keyframe requests and short-GOP recovery are live too — no `gst-launch` restart per step.
+//! [`start_frames`] is the same for the app's own encoder on the X11 screen's raw frames.
 
 #![cfg(target_os = "linux")]
 
@@ -34,7 +35,7 @@ mod au;
 mod frames;
 mod live;
 pub use au::{AccessUnit, AccessUnitFn};
-pub use frames::{FrameEncoder, FrameEncoderFactory, RawFrame};
+pub use frames::{start_frames, FrameEncoder, FrameEncoderFactory, RawFrame};
 pub use live::{start_pipeline, start_pipeline_with_au, EncodeMsFn, StartError};
 use crate::pipeline::gst::WaylandConvert;
 
@@ -72,8 +73,8 @@ pub struct WaylandCapture {
 	session: Option<Session<Screencast>>,
 	/// The PipeWire remote (Wayland); `None` on a portal-less X11 pipeline.
 	_pw_fd: Option<OwnedFd>,
-	/// Frames the encoder put out, counted by the encode meter of [`start_pipeline`]
-	/// (stays 0 on a portal capture, which has no meter).
+	/// Frames the encoder put out, counted by the encode meter of [`start_pipeline`] or the
+	/// app's raw-frame encoder (stays 0 on a portal capture with a gst encoder).
 	encoded: Arc<AtomicU64>,
 	/// Set when the bus reported an error / EOS (the pipeline is dead).
 	dead: Arc<AtomicBool>,
@@ -194,8 +195,9 @@ impl WaylandCapture {
 		force_key_unit(enc)
 	}
 
-	/// Frames the encoder has put out so far — counted only on a pipeline started with
-	/// [`start_pipeline`] (its encode meter); always 0 on a portal capture. The caller's
+	/// Frames the encoder has put out so far — counted on a pipeline started with
+	/// [`start_pipeline`] (its encode meter) and by the app's raw-frame encoder; always 0 on a
+	/// portal capture with a gst encoder. The caller's
 	/// "no first frame" watchdog reads it.
 	pub fn frames_encoded(&self) -> u64 {
 		self.encoded.load(Ordering::Relaxed)
@@ -320,7 +322,6 @@ pub async fn start_with(
 /// [`start`], but first try the app's own encoder on raw NV12 frames (`frames`, see
 /// `frames.rs`); when it cannot be built (or the frames never come) the gst-encoder pipeline
 /// (`encoder_fragment` to `ip:port`) runs on the same portal session, exactly as `start`.
-/// Screen casts only (a window cast keeps the gst pipeline, which scales it into its box).
 pub async fn start_with_frames(
 	ip: &str,
 	port: u16,
@@ -333,8 +334,7 @@ pub async fn start_with_frames(
 }
 
 /// The general form of [`start`]: a [`Source`] plus an optional app-side raw-frame encoder
-/// (`frames`, screen casts only — a window cast always runs the gst pipeline, which scales it
-/// into its box).
+/// (`frames`; a window cast is scaled into its box for it too).
 pub async fn start_full(
 	ip: &str,
 	port: u16,
@@ -352,6 +352,8 @@ pub async fn start_full(
 /// `port` are then unused. Such a fragment only runs in-process; without a handler, with
 /// `system_gst`, or when the in-process GStreamer lacks an element, this fails (before the
 /// portal dialog opens, unless `frames` may still serve the stream).
+///
+/// An EMPTY `encoder_fragment` = no gst encoder has this codec, only `frames` does.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_full_with_au(
 	ip: &str,
@@ -397,9 +399,13 @@ pub async fn start_full_with_au(
 	};
 	// Nothing would send this encoder's output. The app's own raw-frame encoder may still run.
 	const NO_AU_PATH: &str = "this encoder puts out bare access units: it needs the in-process GStreamer and a handler for them";
-	let no_au_path = crate::pipeline::gst::needs_packetizer(encoder_fragment) && (!in_process || on_au.is_none());
-	if no_au_path && (window || frames.is_none()) {
-		anyhow::bail!(NO_AU_PATH);
+	let no_gst_path = if encoder_fragment.is_empty() {
+		Some("no GStreamer encoder has this codec")
+	} else {
+		(crate::pipeline::gst::needs_packetizer(encoder_fragment) && (!in_process || on_au.is_none())).then_some(NO_AU_PATH)
+	};
+	if let Some(why) = no_gst_path.filter(|_| frames.is_none()) {
+		anyhow::bail!(why);
 	}
 	let (mut guard, node_id, pw_fd, token, stream_rect, cast_size) = open_portal(restore_token, window).await?;
 	let size = size_for(cast_size);
@@ -428,10 +434,12 @@ pub async fn start_full_with_au(
 		region
 	});
 
-	// The app's own encoder on raw frames first (in-process GStreamer only, screen casts).
-	if let Some(factory) = frames.filter(|_| !window && gst::init().is_ok() && missing_elements(&frames::pipeline_desc(0, 0)).is_empty()) {
+	// The app's own encoder on raw frames first (in-process GStreamer only).
+	let frames_desc = crate::pipeline::gst::wayland_frames_pipeline(pw_fd.as_raw_fd(), node_id, size);
+	let mut frames_err = None;
+	if let Some(factory) = frames.filter(|_| gst::init().is_ok() && missing_elements(&frames_desc).is_empty()) {
 		let dead = Arc::new(AtomicBool::new(false));
-		match frames::run(pw_fd.as_raw_fd(), node_id, factory, dead.clone()).await {
+		match frames::run(&frames_desc, factory, dead.clone()).await {
 			Ok((pipeline, slot)) => {
 				let session = guard.0.take().expect("session present on success");
 				let short_gop = Arc::new(AtomicBool::new(false));
@@ -441,10 +449,10 @@ pub async fn start_full_with_au(
 				tracing::info!("wayland capture on the app's raw-frame encoder");
 				return Ok((
 					WaylandCapture {
+						encoded: slot.encoded(),
 						backend: Backend::Frames { pipeline, slot },
 						session: Some(session),
 						_pw_fd: Some(pw_fd),
-						encoded: Arc::new(AtomicU64::new(0)),
 						dead,
 						short_gop,
 						stopped,
@@ -454,11 +462,14 @@ pub async fn start_full_with_au(
 					token,
 				));
 			}
-			Err(e) => tracing::warn!("raw-frame encoder unavailable, using the gst encoder pipeline: {e}"),
+			Err(e) => {
+				tracing::warn!("raw-frame encoder unavailable, using the gst encoder pipeline: {e}");
+				frames_err = Some(e);
+			}
 		}
 	}
-	if no_au_path {
-		anyhow::bail!(NO_AU_PATH);
+	if let Some(why) = no_gst_path {
+		return Err(frames_err.unwrap_or_else(|| anyhow::anyhow!(why)));
 	}
 
 	// The PipeWire node can lag the portal reply by a moment: retry the pipeline start a

@@ -1,4 +1,5 @@
-//! Raw-frame Wayland capture: the portal's PipeWire stream converted to NV12 in GStreamer and
+//! Raw-frame capture: the portal's PipeWire stream (Wayland) or `ximagesrc` (X11,
+//! [`start_frames`]) converted to NV12 in GStreamer and
 //! handed, frame by frame, to an encoder the APP supplies ([`FrameEncoder`]) instead of a gst
 //! encoder element.
 //!
@@ -8,17 +9,17 @@
 //! and packetizes the stream itself. Pipeline:
 //!
 //! ```text
-//! pipewiresrc ! queue leaky ! videoconvert n-threads=0 ! video/x-raw,format=NV12,colorimetry=bt709 ! fakesink (handoff)
+//! pipewiresrc | ximagesrc ! queue leaky ! videoconvert n-threads=0 [! videoscale] ! video/x-raw,format=NV12,colorimetry=bt709 ! fakesink (handoff)
 //! ```
 //!
 //! The encoder is built on the first frame (its size is the cast's, known only then) by the
 //! app's [`FrameEncoderFactory`], and rebuilt when the size changes (a resolution change of the
-//! streamed monitor). `start` waits for that first build: when it fails the caller falls back to
+//! streamed monitor; a window cast is scaled to a fixed size). `start` waits for that first build: when it fails the caller falls back to
 //! the gst-encoder pipeline on the same portal session, so the client never sees the attempt.
 //!
-//! Untested on real hardware (no Wayland + NVIDIA test host yet).
+//! Untested on real hardware (no Linux + NVIDIA test host yet).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,10 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_video as gst_video;
 use gstreamer_video::prelude::*;
+
+use super::live::{EncodeMsFn, StartError};
+use super::{missing_elements, Backend, WaylandCapture};
+use crate::pipeline::gst::FRAME_SINK_NAME as SINK_NAME;
 
 /// One NV12 picture in system memory (GStreamer's mapped buffer, valid for the call only).
 pub struct RawFrame<'a> {
@@ -57,20 +62,6 @@ pub trait FrameEncoder: Send {
 /// Builds the encoder for a `width × height` stream (called on the streaming thread).
 pub type FrameEncoderFactory = Box<dyn FnMut(u32, u32) -> Result<Box<dyn FrameEncoder>, String> + Send>;
 
-/// The `gst-launch` description of the raw-frame pipeline (see the module doc).
-pub(crate) fn pipeline_desc(fd: i32, node_id: u32) -> String {
-	// Older pipewiresrc defaults to eight buffers; newer KWin can offer fewer.
-	// Allow allocation to negotiate instead of failing when those ranges do not overlap.
-	format!(
-		"pipewiresrc fd={fd} path={node_id} min-buffers=1 do-timestamp=true keepalive-time=1000 \
-		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
-		 ! videoconvert n-threads=0 ! video/x-raw,format=NV12,colorimetry=bt709 \
-		 ! fakesink name={SINK_NAME} sync=false signal-handoffs=true"
-	)
-}
-
-const SINK_NAME: &str = "psink";
-
 /// The encoder slot the streaming thread and the controls share.
 pub(crate) struct Slot {
 	enc: Mutex<SlotState>,
@@ -79,6 +70,8 @@ pub(crate) struct Slot {
 	/// A build failed (start falls back; mid-stream it marks the capture dead).
 	failed: Mutex<Option<String>>,
 	dead: Arc<AtomicBool>,
+	/// Frames the encoder took ([`WaylandCapture::frames_encoded`]).
+	encoded: Arc<AtomicU64>,
 }
 
 struct SlotState {
@@ -86,9 +79,53 @@ struct SlotState {
 	enc: Option<Box<dyn FrameEncoder>>,
 	size: (u32, u32),
 	last_err_log: Option<Instant>,
+	meter: Meter,
+}
+
+/// The smoothed time one `encode` call takes, reported about once a second.
+struct Meter {
+	report: Option<EncodeMsFn>,
+	ema_ms: f32,
+	last: Instant,
+}
+
+impl Meter {
+	fn new(report: Option<EncodeMsFn>) -> Self {
+		Self { report, ema_ms: 0.0, last: Instant::now() }
+	}
+
+	fn add(&mut self, took: Duration) {
+		let Some(report) = &self.report else { return };
+		let ms = took.as_secs_f32() * 1000.0;
+		self.ema_ms = if self.ema_ms == 0.0 { ms } else { self.ema_ms * 0.9 + ms * 0.1 };
+		if self.last.elapsed() >= Duration::from_secs(1) {
+			self.last = Instant::now();
+			report(self.ema_ms);
+		}
+	}
 }
 
 impl Slot {
+	fn new(factory: FrameEncoderFactory, dead: Arc<AtomicBool>, on_encode_ms: Option<EncodeMsFn>) -> Arc<Self> {
+		Arc::new(Self {
+			enc: Mutex::new(SlotState {
+				factory,
+				enc: None,
+				size: (0, 0),
+				last_err_log: None,
+				meter: Meter::new(on_encode_ms),
+			}),
+			ready: AtomicBool::new(false),
+			failed: Mutex::new(None),
+			dead,
+			encoded: Arc::default(),
+		})
+	}
+
+	pub(crate) fn encoded(&self) -> Arc<AtomicU64> {
+		self.encoded.clone()
+	}
+
 	/// Run `f` on the live encoder (no-op `None` before the first frame).
 	pub(crate) fn with<R>(&self, f: impl FnOnce(&mut (dyn FrameEncoder + 'static)) -> R) -> Option<R> {
 		let mut st = self.enc.lock().unwrap_or_else(|e| e.into_inner());
@@ -106,13 +143,13 @@ impl Slot {
 			st.enc = None;
 			match (st.factory)(size.0, size.1) {
 				Ok(e) => {
-					tracing::info!(w = size.0, h = size.1, "wayland raw-frame encoder built");
+					tracing::info!(w = size.0, h = size.1, "raw-frame encoder built");
 					st.enc = Some(e);
 					st.size = size;
 					self.ready.store(true, Ordering::SeqCst);
 				}
 				Err(e) => {
-					tracing::warn!(w = size.0, h = size.1, "wayland raw-frame encoder build failed: {e}");
+					tracing::warn!(w = size.0, h = size.1, "raw-frame encoder build failed: {e}");
 					*self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
 					if self.ready.load(Ordering::SeqCst) {
 						// Mid-stream (a resize): nothing encodes any more.
@@ -122,11 +159,16 @@ impl Slot {
 				}
 			}
 		}
+		let t0 = Instant::now();
 		let r = st.enc.as_deref_mut().map(|e| e.encode(frame));
+		if let Some(Ok(())) = r {
+			self.encoded.fetch_add(1, Ordering::Relaxed);
+			st.meter.add(t0.elapsed());
+		}
 		if let Some(Err(e)) = r {
 			let due = st.last_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
 			if due {
-				tracing::warn!("wayland raw-frame encode failed: {e}");
+				tracing::warn!("raw-frame encode failed: {e}");
 				st.last_err_log = Some(Instant::now());
 			}
 		}
@@ -153,28 +195,21 @@ fn planes<'a>(f: &'a gst_video::VideoFrameRef<&gst::BufferRef>) -> Option<RawFra
 	})
 }
 
-/// Build the raw-frame pipeline on the portal's node, set it PLAYING and wait (bounded) until the
-/// first frame built the encoder. Err (pipeline torn down) = the caller uses the gst encoders.
-pub(crate) async fn run(
-	fd: i32,
-	node_id: u32,
+/// Parse a raw-frame description (state NULL) and connect its sink to the encoder slot.
+fn build(
+	desc: &str,
 	factory: FrameEncoderFactory,
 	dead: Arc<AtomicBool>,
+	on_encode_ms: Option<EncodeMsFn>,
 ) -> anyhow::Result<(gst::Pipeline, Arc<Slot>)> {
-	let desc = pipeline_desc(fd, node_id);
-	let pipeline = gst::parse::launch(&desc)
+	let pipeline = gst::parse::launch(desc)
 		.map_err(|e| anyhow::anyhow!("raw-frame pipeline parse failed: {e}"))?
 		.downcast::<gst::Pipeline>()
 		.map_err(|_| anyhow::anyhow!("raw-frame description did not build a pipeline"))?;
 	let sink = pipeline
 		.by_name(SINK_NAME)
 		.ok_or_else(|| anyhow::anyhow!("raw-frame pipeline has no sink"))?;
-	let slot = Arc::new(Slot {
-		enc: Mutex::new(SlotState { factory, enc: None, size: (0, 0), last_err_log: None }),
-		ready: AtomicBool::new(false),
-		failed: Mutex::new(None),
-		dead,
-	});
+	let slot = Slot::new(factory, dead, on_encode_ms);
 	let s = slot.clone();
 	// The caps of the sink pad, parsed once per change.
 	let info: Mutex<Option<(gst::Caps, gst_video::VideoInfo)>> = Mutex::new(None);
@@ -194,6 +229,79 @@ pub(crate) async fn run(
 		}
 		None
 	});
+	Ok((pipeline, slot))
+}
+
+/// The X11 twin of the portal's raw-frame capture: run `desc`
+/// (`pipeline::gst::x11_frames_pipeline`) in this process and encode its frames with the app's
+/// encoder. Same handle and rules as [`super::start_pipeline`] (blocking, no tokio runtime
+/// needed, returns after the first encoded frame), and [`WaylandCapture::request_rfi`] works.
+pub fn start_frames(
+	desc: &str,
+	factory: FrameEncoderFactory,
+	on_encode_ms: Option<EncodeMsFn>,
+	first_frame_within: Duration,
+) -> Result<WaylandCapture, StartError> {
+	gst::init().map_err(|e| StartError::Unavailable(format!("init failed: {e}")))?;
+	let missing = missing_elements(desc);
+	if !missing.is_empty() {
+		return Err(StartError::Unavailable(format!("lacks elements: {}", missing.join(", "))));
+	}
+	let dead = Arc::new(AtomicBool::new(false));
+	let (pipeline, slot) =
+		build(desc, factory, dead.clone(), on_encode_ms).map_err(|e| StartError::Unavailable(e.to_string()))?;
+	let (short_gop, stopped) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+	let error: Arc<Mutex<Option<String>>> = Arc::default();
+	// Owns the pipeline from here on: an early return drops it, which stops everything.
+	let cap = WaylandCapture {
+		backend: Backend::Frames { pipeline: pipeline.clone(), slot: slot.clone() },
+		session: None,
+		_pw_fd: None,
+		encoded: slot.encoded(),
+		dead: dead.clone(),
+		short_gop: short_gop.clone(),
+		stopped: stopped.clone(),
+		pointer_region: None,
+		stream_rect: None,
+	};
+	let key = slot.clone();
+	let force_key = move || {
+		key.with(|e| e.request_keyframe());
+	};
+	super::live::spawn_watch_thread(&pipeline, force_key, dead.clone(), short_gop, stopped, error.clone());
+	let bus_error = || error.lock().unwrap_or_else(|e| e.into_inner()).take();
+	if let Err(e) = pipeline.set_state(gst::State::Playing) {
+		std::thread::sleep(Duration::from_millis(150));
+		return Err(StartError::Failed(bus_error().unwrap_or_else(|| e.to_string())));
+	}
+	let t0 = Instant::now();
+	loop {
+		if cap.frames_encoded() > 0 {
+			tracing::info!("raw-frame capture running, first frame encoded");
+			return Ok(cap);
+		}
+		if let Some(e) = slot.failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+			return Err(StartError::Failed(e));
+		}
+		if dead.load(Ordering::Relaxed) {
+			return Err(StartError::Failed(bus_error().unwrap_or_else(|| "bus error / EOS".into())));
+		}
+		if t0.elapsed() >= first_frame_within {
+			return Err(StartError::NoFirstFrame);
+		}
+		std::thread::sleep(Duration::from_millis(10));
+	}
+}
+
+/// Build the raw-frame pipeline on the portal's node (`desc`), set it PLAYING and wait (bounded)
+/// until the first frame built the encoder. Err (pipeline torn down) = the caller uses the gst
+/// encoders.
+pub(crate) async fn run(
+	desc: &str,
+	factory: FrameEncoderFactory,
+	dead: Arc<AtomicBool>,
+) -> anyhow::Result<(gst::Pipeline, Arc<Slot>)> {
+	let (pipeline, slot) = build(desc, factory, dead, None)?;
 	pipeline
 		.set_state(gst::State::Playing)
 		.map_err(|e| anyhow::anyhow!("raw-frame pipeline could not start: {e}"))?;
@@ -244,10 +352,55 @@ mod tests {
 
 	#[test]
 	fn pipeline_desc_ends_in_a_handoff_sink() {
-		let d = pipeline_desc(7, 42);
+		let d = crate::pipeline::gst::wayland_frames_pipeline(7, 42, None);
 		assert!(d.starts_with("pipewiresrc fd=7 path=42 min-buffers=1 "));
 		assert!(d.contains("video/x-raw,format=NV12"));
+		assert!(!d.contains("videoscale"));
 		assert!(d.ends_with("fakesink name=psink sync=false signal-handoffs=true"));
+		// A window cast is scaled into its box, so a resize never rebuilds the encoder.
+		let w = crate::pipeline::gst::wayland_frames_pipeline(7, 42, Some((1281, 720)));
+		assert!(w.contains("videoscale n-threads=0 add-borders=true ! video/x-raw,width=1280,height=720,"));
+	}
+
+	/// `start_frames` with `videotestsrc` for the screen: it returns after the first encoded
+	/// frame, counts frames, reports the encode time, hands controls to the encoder and stops.
+	#[test]
+	fn start_frames_runs_the_apps_encoder() {
+		let frames = Arc::new(Mutex::new(Vec::new()));
+		let reports = Arc::new(AtomicU64::new(0));
+		let (f2, r2) = (frames.clone(), reports.clone());
+		let factory: FrameEncoderFactory =
+			Box::new(move |_, _| Ok(Box::new(Counting { frames: f2.clone() }) as Box<dyn FrameEncoder>));
+		let source = "videotestsrc is-live=true ! video/x-raw,format=BGRx,width=640,height=361,framerate=30/1";
+		let x11 = crate::pipeline::gst::x11_frames_pipeline(":0", 30, None, None, Some((320, 180)));
+		// The real description from the queue on: convert, scale, sink.
+		let tail = &x11[x11.find("! queue").unwrap()..];
+		let cap = start_frames(
+			&format!("{source} {tail}"),
+			factory,
+			Some(Box::new(move |_| {
+				r2.fetch_add(1, Ordering::Relaxed);
+			})),
+			Duration::from_secs(5),
+		)
+		.expect("starts");
+		assert!(cap.is_raw_frames() && cap.is_alive() && cap.frames_encoded() > 0);
+		assert!(cap.set_bitrate(5000) && cap.request_keyframe() && !cap.request_rfi(1, 2));
+		std::thread::sleep(Duration::from_millis(1600));
+		assert!(cap.frames_encoded() > 20 && reports.load(Ordering::Relaxed) > 0);
+		drop(cap);
+		assert!(frames.lock().unwrap().iter().all(|&(w, h, _)| (w, h) == (320, 180)));
+	}
+
+	#[test]
+	fn start_frames_reports_a_refused_encoder() {
+		let factory: FrameEncoderFactory = Box::new(|_, _| Err("no NVENC".into()));
+		let desc = format!(
+			"videotestsrc is-live=true ! videoconvert ! video/x-raw,format=NV12 \
+			 ! fakesink name={SINK_NAME} sync=false signal-handoffs=true"
+		);
+		let err = start_frames(&desc, factory, None, Duration::from_secs(5)).err().expect("refused");
+		assert_eq!(err, StartError::Failed("no NVENC".into()));
 	}
 
 	/// The same sink + handoff plumbing with `videotestsrc` in place of PipeWire: the factory
@@ -262,12 +415,7 @@ mod tests {
 			b2.lock().unwrap().push((w, h));
 			Ok(Box::new(Counting { frames: f2.clone() }) as Box<dyn FrameEncoder>)
 		});
-		let slot = Arc::new(Slot {
-			enc: Mutex::new(SlotState { factory, enc: None, size: (0, 0), last_err_log: None }),
-			ready: AtomicBool::new(false),
-			failed: Mutex::new(None),
-			dead: Arc::new(AtomicBool::new(false)),
-		});
+		let slot = Slot::new(factory, Arc::default(), None);
 		let desc = format!(
 			"videotestsrc num-buffers=5 ! video/x-raw,width=322,height=180 ! videoconvert \
 			 ! video/x-raw,format=NV12 ! fakesink name={SINK_NAME} sync=false signal-handoffs=true"

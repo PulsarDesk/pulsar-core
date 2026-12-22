@@ -1343,3 +1343,44 @@ fn wire_ids_round_trip() {
 	assert_eq!(crate::adapt::codec_from_wire("Av1"), VCodec::Av1);
 	assert_eq!(crate::adapt::codec_from_wire("vp9"), VCodec::H264);
 }
+
+/// The requested size of a full-screen X11 stream: the CPU scales for every encoder but the
+/// Rockchip one on direct BGRx, which scales on the RGA blitter.
+#[test]
+fn gst_x11_screen_pipeline_scales_to_the_requested_size() {
+	let region = Some((1920, 0, 2560, 1440));
+	let p = gst::x11_pipeline_sized(":0", 60, "vah264enc name=venc x=1", "10.0.0.2", 9000, false, region, Some((1281, 720)));
+	assert!(p.starts_with("ximagesrc display-name=:0 startx=1920 starty=0 endx=4479 endy=1439 use-damage=0 "), "{p}");
+	assert!(
+		p.contains(
+			"! videoconvert n-threads=0 ! videoscale n-threads=0 \
+			 ! video/x-raw,format=NV12,colorimetry=bt709,width=1280,height=720,pixel-aspect-ratio=1/1 \
+			 ! vah264enc name=venc x=1 ! udpsink host=10.0.0.2 port=9000 sync=false"
+		),
+		"{p}"
+	);
+	// No size asked for: the monitor's own, as before.
+	let p = gst::x11_pipeline(":0", 60, "vah264enc name=venc", "10.0.0.2", 9000, false, None);
+	assert!(!p.contains("videoscale") && !p.contains("width="), "{p}");
+
+	let mpp = "mpph265enc name=venc bps=8000000 ! h265parse ! rtph265pay";
+	let p = gst::x11_pipeline_sized(":0", 60, mpp, "10.0.0.2", 9000, true, None, Some((1280, 720)));
+	assert!(p.contains("format=BGRx,framerate=60/1") && !p.contains("videoconvert"), "{p}");
+	assert!(p.contains("! mpph265enc name=venc width=1280 height=720 bps=8000000 ! h265parse"), "{p}");
+	// Its CPU-convert twin scales before the encoder.
+	let p = gst::x11_pipeline_sized(":0", 60, mpp, "10.0.0.2", 9000, false, None, Some((1280, 720)));
+	assert!(p.contains("videoscale") && p.contains(mpp), "{p}");
+	// Another encoder cannot scale direct BGRx: the CPU path.
+	let p = gst::x11_pipeline_sized(":0", 60, "x264enc name=venc", "10.0.0.2", 9000, true, None, Some((1280, 720)));
+	assert!(p.contains("videoscale") && !p.contains("format=BGRx"), "{p}");
+}
+
+#[test]
+fn gst_x11_frames_pipeline_ends_in_nv12_for_the_app() {
+	let sink = "! fakesink name=psink sync=false signal-handoffs=true";
+	let p = gst::x11_frames_pipeline(":0", 0, None, None, None);
+	assert!(p.contains("framerate=1/1") && p.ends_with(&format!("video/x-raw,format=NV12,colorimetry=bt709 {sink}")), "{p}");
+	let p = gst::x11_frames_pipeline(":0", 60, Some(7), None, Some((801, 600)));
+	assert!(p.starts_with("ximagesrc display-name=:0 xid=7 ") && p.contains("width=800,height=600,"), "{p}");
+	assert!(p.ends_with(sink), "{p}");
+}

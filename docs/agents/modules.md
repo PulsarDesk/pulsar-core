@@ -219,6 +219,14 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   client's window picker list) — two listings of the same EWMH data, kept separate since
   the merge (`parity/all`); a later cleanup can fold one into the other. Empty on Wayland.
   Untested on Linux hardware.
+- **X11 with the app's own encoder and a stream size** (2026-12-22, untested on hardware):
+  `capture::start_frames(desc, factory, on_encode_ms, first_frame_within)` runs
+  `pipeline::gst::x11_frames_pipeline` (screen, one monitor or one window as NV12) into the app's
+  `FrameEncoder`: the X11 twin of the portal's raw-frame capture (RFI, live bitrate, frame count).
+  `x11_pipeline_sized` scales a full-screen stream to the requested size: `videoscale` on the CPU,
+  or `mpph26xenc`'s own `width` / `height` (RGA) on the direct BGRx path. A Wayland window cast
+  reaches the app's encoder too, scaled into its box, and `start_full_with_au` takes an empty
+  encoder fragment when no gst encoder has the codec.
 - `capture.rs` — **Linux-only** (`cfg`): Wayland XDG ScreenCast portal →
   PipeWire → an **in-process GStreamer pipeline** (gstreamer-rs; live `set_bitrate`,
   `request_keyframe`, `set_short_gop`); `is_wayland()`. Build needs the GStreamer dev

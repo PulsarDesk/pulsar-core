@@ -136,7 +136,10 @@ pub fn start_pipeline_with_au(
 		pointer_region: None,
 		stream_rect: None,
 	};
-	spawn_watch_thread(&pipeline, venc, dead.clone(), short_gop, stopped, error.clone());
+	let key = move || {
+		venc.as_ref().map(force_key_unit);
+	};
+	spawn_watch_thread(&pipeline, key, dead.clone(), short_gop, stopped, error.clone());
 	// A live source answers NO_PREROLL / ASYNC here — accepted; only an outright refusal fails.
 	if let Err(e) = pipeline.set_state(gst::State::Playing) {
 		// Give the watch thread a moment to pick the element's own error off the bus.
@@ -210,11 +213,11 @@ fn attach_meter(enc: &gst::Element, encoded: Arc<AtomicU64>, on_ms: Option<Encod
 }
 
 /// One std thread per pipeline: drains the bus (error / EOS → `dead`) and, while `short_gop`
-/// is set, forces a key unit every 500 ms. Exits within ~100 ms of `stopped`. The first bus
+/// is set, forces a keyframe (`key`) every 500 ms. Exits within ~100 ms of `stopped`. The first bus
 /// error's text goes to `error` (the start reports it).
-fn spawn_watch_thread(
+pub(super) fn spawn_watch_thread(
 	pipeline: &gst::Pipeline,
-	venc: Option<gst::Element>,
+	key: impl Fn() + Send + 'static,
 	dead: Arc<AtomicBool>,
 	short_gop: Arc<AtomicBool>,
 	stopped: Arc<AtomicBool>,
@@ -260,9 +263,7 @@ fn spawn_watch_thread(
 			if now >= next_key {
 				next_key = now + KEY_EVERY;
 				if short_gop.load(Ordering::Relaxed) && !dead.load(Ordering::Relaxed) {
-					if let Some(enc) = &venc {
-						let _ = force_key_unit(enc);
-					}
+					key();
 				}
 			}
 		}
