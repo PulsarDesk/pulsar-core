@@ -22,6 +22,7 @@ use pulsar_core::service::{
 	self, decode_data, is_bye, is_pong, media, request_stream, send_bye, send_data, send_input,
 	send_input_held, send_keepalive, ClientStats, DataMsg, InputEvent, StreamReq,
 };
+use pulsar_core::transfer::{self, Transfers};
 use pulsar_core::{Session, Transport, VCodec};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -150,6 +151,8 @@ impl Play {
 
 pub struct Client {
 	pub log: Arc<ClientLog>,
+	/// `None`: a client from before `pulsar_core::transfer`.
+	pub transfers: Option<Transfers>,
 	cmd: mpsc::UnboundedSender<Cmd>,
 	task: JoinHandle<()>,
 }
@@ -168,7 +171,14 @@ impl Drop for Client {
 
 impl Client {
 	/// Start the stream on an accepted session.
-	pub async fn play(mut session: Session, play: Play) -> Self {
+	pub async fn play(session: Session, play: Play) -> Self {
+		Self::with_files(session, play, None).await
+	}
+	pub async fn with_files(
+		mut session: Session,
+		play: Play,
+		files: Option<transfer::Config>,
+	) -> Self {
 		let caps = service::query_stream_caps(&mut session)
 			.await
 			.expect("host caps");
@@ -176,10 +186,19 @@ impl Client {
 			media::encrypted_media(&caps.features),
 			"the host offers media inside the session"
 		);
+		let transfers = match files {
+			Some(c) => Some(Transfers::start(&session, c).await),
+			None => None,
+		};
 		let log = Arc::new(ClientLog::default());
 		let (cmd, rx) = mpsc::unbounded_channel();
-		let task = tokio::spawn(run(session, play, rx, log.clone()));
-		Self { log, cmd, task }
+		let task = tokio::spawn(run(session, play, rx, log.clone(), transfers.clone()));
+		Self {
+			log,
+			transfers,
+			cmd,
+			task,
+		}
 	}
 	pub fn input(&self, ev: InputEvent) {
 		let _ = self.cmd.send(Cmd::Input(ev));
@@ -242,6 +261,7 @@ async fn run(
 	play: Play,
 	mut cmds: mpsc::UnboundedReceiver<Cmd>,
 	log: Arc<ClientLog>,
+	transfers: Option<Transfers>,
 ) {
 	let end = |why| *log.ended.lock().unwrap() = Some(why);
 	let t0 = Instant::now();
@@ -307,6 +327,9 @@ async fn run(
 				let Some(b) = m else { return end("session closed") };
 				let now = Instant::now();
 				last_heard = now;
+				if transfers.as_ref().is_some_and(|t| t.on_payload(&b)) {
+					continue;
+				}
 				match media::parse(&b) {
 					Some((media::TAG_VIDEO, rtp)) => {
 						let Some(seq) = media::rtp_seq(rtp) else { continue };
@@ -342,7 +365,10 @@ async fn run(
 					None => match decode_data(&b) {
 						Some(DataMsg::Clipboard(s)) => log.clipboard.lock().unwrap().push(s),
 						Some(DataMsg::Chat(s)) => log.chat.lock().unwrap().push(s),
-						Some(m) => log.files.lock().unwrap().on(m),
+						Some(m) => match &transfers {
+							Some(t) => t.on_legacy(m),
+							None => log.files.lock().unwrap().on(m),
+						},
 						None => {}
 					},
 				}

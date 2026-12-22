@@ -19,6 +19,7 @@ use pulsar_core::service::{
 	accept, need_password, recv_client_auth, reject, serve_with, ClientAuth, ClientStats,
 	Credential, DataHandlers, DataMsg, InputEvent, StreamCaps, StreamReq,
 };
+use pulsar_core::transfer::{self, Transfers};
 use pulsar_core::{Node, Session, SessionSender, Transport};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -34,12 +35,16 @@ pub enum Popup {
 	Deny,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Policy {
 	pub password: String,
 	/// Unattended access: nobody is asked for anything.
 	pub unattended: bool,
 	pub popup: Popup,
+	/// Takes part in `pulsar_core::transfer`; `None`: a host from before it.
+	pub files: Option<transfer::Config>,
+	/// The one file an old host answers `FsGet` with (name, content).
+	pub old_file: Option<(String, Vec<u8>)>,
 }
 
 impl Policy {
@@ -48,6 +53,14 @@ impl Policy {
 			password: pw.into(),
 			unattended: false,
 			popup: Popup::Ignore,
+			files: None,
+			old_file: None,
+		}
+	}
+	pub fn files(self, files: transfer::Config) -> Self {
+		Self {
+			files: Some(files),
+			..self
 		}
 	}
 	pub fn unattended() -> Self {
@@ -131,6 +144,8 @@ pub struct Host {
 	pub log: Arc<HostLog>,
 	/// The live session's "view only" switch.
 	pub view_only: Arc<AtomicBool>,
+	/// The newest session's.
+	pub transfers: Arc<Mutex<Option<Transfers>>>,
 	outbound: Arc<Mutex<Option<mpsc::Sender<DataMsg>>>>,
 	task: JoinHandle<()>,
 }
@@ -146,7 +161,9 @@ impl Host {
 		let log = Arc::new(HostLog::default());
 		let view_only = Arc::new(AtomicBool::new(false));
 		let outbound = Arc::new(Mutex::new(None));
+		let transfers = Arc::new(Mutex::new(None));
 		let (l, v, o) = (log.clone(), view_only.clone(), outbound.clone());
+		let t = transfers.clone();
 		let task = tokio::spawn(async move {
 			while let Some(session) = node.next_incoming().await {
 				tokio::spawn(run_session(
@@ -155,12 +172,14 @@ impl Host {
 					l.clone(),
 					v.clone(),
 					o.clone(),
+					t.clone(),
 				));
 			}
 		});
 		Self {
 			log,
 			view_only,
+			transfers,
 			outbound,
 			task,
 		}
@@ -231,6 +250,7 @@ async fn run_session(
 	log: Arc<HostLog>,
 	view_only: Arc<AtomicBool>,
 	outbound: Arc<Mutex<Option<mpsc::Sender<DataMsg>>>>,
+	files: Arc<Mutex<Option<Transfers>>>,
 ) {
 	let Some(vo) = authorize(&mut session, &policy, &log).await else {
 		let _ = reject(&mut session).await;
@@ -244,7 +264,53 @@ async fn run_session(
 		log.pq_sessions.fetch_add(1, Relaxed);
 	}
 
+	let transfers = match policy.files.clone() {
+		Some(mut c) => {
+			let (vo, allowed) = (view_only.clone(), c.allowed.clone());
+			c.allowed = Arc::new(move || !vo.load(Relaxed) && allowed());
+			Some(Transfers::start(&session, c).await)
+		}
+		None => None,
+	};
+	*files.lock().unwrap() = transfers.clone();
+
 	let (out_tx, out_rx) = mpsc::channel(256);
+	let fs_tx = out_tx.clone();
+	let share = policy.old_file.clone();
+	let on_fs = move |m: DataMsg| {
+		let DataMsg::FsGet { path } = m else { return };
+		let (tx, share) = (fs_tx.clone(), share.clone());
+		tokio::spawn(async move {
+			// The desktop's way: a refusal is an empty file that wants one chunk.
+			let name = path.rsplit('/').next().unwrap_or_default().to_string();
+			let data = share.filter(|f| f.0 == name).map(|f| f.1);
+			let size = data.as_ref().map_or(0, Vec::len) as u64;
+			let chunks = if data.is_some() {
+				size.div_ceil(2048) as u32
+			} else {
+				1
+			};
+			let _ = tx
+				.send(DataMsg::FileBegin {
+					id: 5,
+					name,
+					size,
+					chunks,
+				})
+				.await;
+			for (i, c) in data.unwrap_or_default().chunks(2048).enumerate() {
+				let _ = tx
+					.send(DataMsg::FileChunk {
+						id: 5,
+						index: i as u32,
+						data: c.to_vec(),
+					})
+					.await;
+				tokio::time::sleep(Duration::from_millis(1)).await;
+			}
+			let _ = tx.send(DataMsg::FileEnd { id: 5 }).await;
+		});
+	};
 	*outbound.lock().unwrap() = Some(out_tx);
 	let (nack_tx, nack_rx) = mpsc::unbounded_channel();
 	let shared = Arc::new(Stream::default());
@@ -288,10 +354,12 @@ async fn run_session(
 	let (l1, l2, l3, l4) = (log.clone(), log.clone(), log.clone(), log.clone());
 	let st = shared.clone();
 	let data = DataHandlers {
+		transfers,
 		outbound: Some(out_rx),
 		on_clipboard: Box::new(move |s| l1.clipboard.lock().unwrap().push(s)),
 		on_chat: Box::new(move |s| l2.chat.lock().unwrap().push(s)),
 		on_file: Box::new(move |m| l3.files.lock().unwrap().on(m)),
+		on_fs: Box::new(on_fs),
 		on_nack: Box::new(move |seqs| {
 			let _ = nack_tx.send(seqs);
 		}),

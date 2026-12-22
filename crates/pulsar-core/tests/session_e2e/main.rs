@@ -19,6 +19,7 @@ mod s2_session;
 mod s3_network;
 mod s4_paths;
 mod s5_lost_requests;
+mod s6_files;
 mod synth;
 mod world;
 
