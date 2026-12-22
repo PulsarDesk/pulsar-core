@@ -322,6 +322,38 @@ fn an_apps_own_files_are_sent_and_go_on() {
 	assert!(!r.dst("a.txt").exists());
 }
 
+/// While the copy was paused somebody wrote to a small file it had saved. That is not overwritten.
+#[test]
+fn what_was_edited_during_a_pause_stays() {
+	for restarted in [false, true] {
+		let mut r = Rig::new(&format!("re-edit{restarted}"));
+		for f in ["a", "b", "c", "d"] {
+			put(&r.src("Game").join(f), &noise(1000, 1));
+		}
+		put(&r.src("Game/z"), &noise(20 * MIB, 2));
+		r.cut = Some(9 * MIB as u64);
+		r.run(Existing::NewCopy);
+		assert!(get(&r.dst("Game/d")) == noise(1000, 1));
+		std::thread::sleep(std::time::Duration::from_millis(30));
+		// As long as before, longer, and one that changed over there, too.
+		put(&r.dst("Game/a"), &noise(1000, 7));
+		put(&r.dst("Game/b"), b"my own words");
+		put(&r.dst("Game/c"), b"mine");
+		put(&r.src("Game/c"), b"theirs");
+		if restarted {
+			super::store::as_after_a_restart(&r.config.state_dir);
+		}
+		r.cut = None;
+		assert_eq!(r.run(Existing::NewCopy).rx, End::Done);
+		assert!(get(&r.dst("Game/a")) == noise(1000, 7));
+		assert_eq!(get(&r.dst("Game/b")), b"my own words");
+		assert_eq!(get(&r.dst("Game/c")), b"mine");
+		assert_eq!(get(&r.dst("Game/c (1)")), b"theirs");
+		assert!(get(&r.dst("Game/z")) == noise(20 * MIB, 2));
+		assert_eq!(tree(&r.dst("Game")).len(), 6);
+	}
+}
+
 /// Once the drive is away nothing more is made in the folder it leaves behind, empty files and
 /// folders included.
 #[test]

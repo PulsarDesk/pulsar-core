@@ -23,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::existing::mtime;
 use super::source::{Origin, Source};
 use super::wire::{Entry, BLOCK};
 use super::work::Asked;
@@ -377,6 +378,9 @@ enum Line {
 	/// A file whose name here is not the one its path gives: hash of the path, path here.
 	#[serde(rename = "n")]
 	Named(u64, String),
+	/// ... and, by the hash of its path, the time it got here and when that was (ms since 1970).
+	#[serde(rename = "k")]
+	Placed(u64, i64, i64),
 	/// A name at the top of the transfer, here.
 	#[serde(rename = "o")]
 	Top(String),
@@ -460,6 +464,7 @@ struct Scan {
 	dirs: HashMap<String, String>,
 	saved: HashMap<u64, Saved>,
 	named: HashMap<u64, String>,
+	placed: HashMap<u64, (i64, i64)>,
 	top: Vec<String>,
 	/// Files not surely on the disk: when they were saved, their checksum, still to be read back?
 	loose: HashMap<u64, (u64, Option<[u8; 32]>, bool)>,
@@ -516,6 +521,9 @@ impl Scan {
 			Line::Named(path, here) => {
 				self.named.insert(path, here);
 			}
+			Line::Placed(path, time, at) => {
+				self.placed.insert(path, (time, at));
+			}
 			Line::Top(here) => self.top.push(here),
 			Line::Part(sig) => {
 				(self.of, self.synced, self.ended) = (sig, 0, false);
@@ -548,6 +556,25 @@ impl Scan {
 	}
 }
 
+/// What became of a file since this transfer saved it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Since {
+	/// Nobody has written to it, though a power cut may have damaged it.
+	Ours,
+	/// Somebody has written to it.
+	Edited,
+	/// Perhaps another file.
+	Unknown,
+}
+
+/// Is there nothing but zeros in it? Larger files than one block are not looked at.
+fn is_blank(file: &Path, m: &std::fs::Metadata) -> bool {
+	if m.len() == 0 || m.len() > BLOCK {
+		return m.len() == 0;
+	}
+	std::fs::read(file).is_ok_and(|d| d.iter().all(|b| *b == 0))
+}
+
 /// The journal of one incoming transfer, open for writing.
 pub struct Record {
 	pub head: Head,
@@ -555,6 +582,8 @@ pub struct Record {
 	/// By path hash.
 	pub saved: HashMap<u64, Saved>,
 	pub named: HashMap<u64, String>,
+	/// By path hash: the time a saved file got, and when it was put in its place.
+	placed: HashMap<u64, (i64, i64)>,
 	/// The names at the top, here.
 	pub top: Vec<String>,
 	pub part: Part,
@@ -598,6 +627,7 @@ impl Record {
 			dirs: HashMap::new(),
 			saved: HashMap::new(),
 			named: HashMap::new(),
+			placed: HashMap::new(),
 			top: Vec::new(),
 			part: Part::default(),
 			file,
@@ -668,6 +698,7 @@ impl Record {
 			dirs: s.dirs,
 			saved: s.saved,
 			named: s.named,
+			placed: s.placed,
 			top: s.top,
 			part,
 			file,
@@ -782,6 +813,40 @@ impl Record {
 		}
 		let sum = sum.filter(|_| !flushed).map_or(String::new(), |s| hex(s));
 		self.line(&Line::Saved(path, sig, size, flushed, sum))
+	}
+
+	/// The file saved last got this time, and its place at `at` (ms since 1970).
+	pub fn add_placed(&mut self, e: &Entry, time: i64, at: i64) -> std::io::Result<()> {
+		let path = path_hash(&e.path);
+		self.placed.insert(path, (time, at));
+		self.line(&Line::Placed(path, time, at))
+	}
+
+	/// What became of the saved file that is `here` now.
+	pub fn since_saved(&self, e: &Entry, here: &Path) -> Since {
+		let Ok(m) = std::fs::symlink_metadata(here) else {
+			return Since::Unknown;
+		};
+		if !m.is_file() {
+			return Since::Unknown;
+		}
+		// Nothing in it that anybody could miss, and what a power cut leaves.
+		if is_blank(here, &m) {
+			return Since::Ours;
+		}
+		let Some((time, at)) = self.placed.get(&path_hash(&e.path)).copied() else {
+			return Since::Unknown;
+		};
+		let now = mtime(&m);
+		// (exFAT keeps 10 ms, FAT 2 s, and that may show only once the drive was away.)
+		let coarse = |step: i64| now % step == 0 && now.abs_diff(time) < step as u64;
+		match now {
+			_ if now == time || coarse(10) || coarse(2000) => Since::Ours,
+			_ if now > at => Since::Edited,
+			// The time of its last write: a power cut took the one it was given.
+			_ if now > at.saturating_sub(60_000) => Since::Ours,
+			_ => Since::Unknown,
+		}
 	}
 
 	pub fn start_part(&mut self, e: &Entry) -> std::io::Result<()> {
@@ -1211,6 +1276,16 @@ pub fn sweep(state_dir: &Path, max_age: Duration) {
 		if old(&note, max_age.max(Duration::from_secs(180 * 24 * 3600))) {
 			let _ = std::fs::remove_file(note);
 		}
+	}
+}
+
+/// Make the journals look like those of an earlier run.
+#[cfg(test)]
+pub fn as_after_a_restart(dir: &Path) {
+	let ours = format!("{{\"run\":{}}}", *RUN);
+	for l in logs(dir) {
+		let text = std::fs::read_to_string(&l).unwrap();
+		std::fs::write(&l, text.replace(&ours, "{\"run\":1}")).unwrap();
 	}
 }
 

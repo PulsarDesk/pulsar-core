@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use super::existing::{self, Names, Seen};
 use super::paths::{self, Rules};
-use super::store::{self, Head, Record as Journal};
+use super::store::{self, Head, Record as Journal, Since};
 use super::wire::{Control, Entry, Problem, Record, BLOCK};
 use super::work::{Claim, End, Port, Reporter};
 use super::{Config, Existing, Obstacle, Offer, Question, Reason, State, Target, Write as Writing};
@@ -987,8 +987,12 @@ impl Saver {
 			let there = self
 				.saved_at(&e, &names)
 				.and_then(|p| Some((std::fs::symlink_metadata(&p).ok()?, p)));
-			let there = there.filter(|(m, _)| m.is_file() && m.len() == e.size);
-			if let Some((_, p)) = there.filter(|(_, p)| self.journal.read_back(&e, p)) {
+			// It was complete once; what somebody made of it since is theirs.
+			let there = there.filter(|(m, p)| {
+				m.is_file() && m.len() == e.size && self.journal.read_back(&e, p)
+					|| self.journal.since_saved(&e, p) == Since::Edited
+			});
+			if let Some((_, p)) = there {
 				report.status.files += 1;
 				report.status.bytes += e.size;
 				if single {
@@ -1456,6 +1460,11 @@ impl Saver {
 			// Some file systems cannot; the copy is whole all the same.
 			let _ = file.set_modified(t);
 		}
+		// Whatever is written to it from now on is not ours.
+		let (got, at) = (
+			file.metadata().map_or(0, |m| existing::mtime(&m)),
+			existing::now_ms(),
+		);
 		let spot = update.then(|| self.spot(&parent, &plain, &e));
 		#[cfg(unix)]
 		{
@@ -1530,7 +1539,8 @@ impl Saver {
 		}
 		drop(file);
 		self.may_write(&self.at(&parent).join(&plain), 0)?;
-		// The source changed after this transfer had saved it once: replace our own copy.
+		// The source changed after this transfer had saved it once, or a drive lost it: replace our
+		// own copy, but not what somebody made of it since. That keeps its name.
 		let ours = self
 			.journal
 			.saved
@@ -1539,7 +1549,7 @@ impl Saver {
 			.flatten();
 		let folder = self.at(&parent);
 		let ours = ours.filter(|p| {
-			p.parent() == Some(&folder) && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+			p.parent() == Some(&folder) && self.journal.since_saved(&e, p) == Since::Ours
 		});
 		let refused = std::cell::Cell::new(false);
 		let rename = |to: &Path| {
@@ -1572,6 +1582,7 @@ impl Saver {
 				here
 			}
 		};
+		self.journal.add_placed(&e, got, at).map_err(|e| disk(&e))?;
 		if names.len() == 1 {
 			self.top(&self.below(&here), report)?;
 		}

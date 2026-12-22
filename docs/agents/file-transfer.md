@@ -197,6 +197,11 @@ files are flushed every 64 MiB and files from 4 MiB when complete. When a copy g
   again: those of the last 120 s, and all of them when the app was restarted, or the copy had
   stopped because of the target. What differs is sent again and replaces itself.
 - The doubt is in the journal until a file was looked at, so a second break does not forget it.
+- What somebody wrote to a saved file since is theirs. The journal has the time each file got and when
+  it was put in its place (`Record::since_saved`): a later change is an edit. The file then counts as
+  copied; if the source changed as well, the new version gets a number (`save (1).txt`). Only a file
+  nobody touched, or one of nothing but zeros (a power cut), is replaced. In an
+  [update](#updating-a-folder) the user has agreed that what differs is replaced, so there it is.
 
 What stays unseen: in one run of the app, a small file saved over two minutes before a copy
 paused for another reason than the target, on a drive that had not written it by then. An app that
@@ -242,8 +247,8 @@ Everything else becomes one plain local name per level:
 
 **A new copy never overwrites anything.** A taken name gets a number: `Game (1)`, `save (1).txt`.
 Single files always do that; a folder only when it is not [updated](#updating-a-folder). Taken means what the file system says, so `data` next to `Data` becomes `data (1)` on Windows and
-both survive. The only file a transfer replaces is one it saved itself, when the source has changed
-since. Limit: when the app dies between giving a file its name and noting it, that one file is
+both survive. The only file a transfer replaces is one it saved itself and nobody has written to, when the
+source has changed since or a drive lost it. Limit: when the app dies between giving a file its name and noting it, that one file is
 saved a second time with a number.
 
 A file appears under its name only when it is complete and checked. Until then it is
