@@ -8,8 +8,9 @@
 //! `ximagesrc` pipeline so X11 hosts (e.g. an Orange Pi 5) can use gst HW encode too.
 //!
 //! Everything here is a pure `String` builder (no gst linkage), unit-tested like
-//! `encode_command`. Runtime availability is probed by the app (`gst-inspect-1.0
-//! --exists` + a one-frame `gst-launch` validation — see `process::validated_gst_encoders`).
+//! `encode_command`. Runtime availability is probed by the app (`gst-inspect-1.0`,
+//! then a one-frame `gst-launch` validation of each [`GstEncoder::elements`] candidate — see
+//! `process::validated_gst_encoders`).
 
 use super::types::VCodec;
 use crate::service::LossRecovery;
@@ -46,7 +47,66 @@ impl GstEncoder {
 	/// `Vaapi` family still serves the entry.
 	pub const PRIORITY: [GstEncoder; 5] = [Self::Mpp, Self::Va, Self::Vaapi, Self::Nv, Self::X264];
 
-	/// The gst element name for a codec, or `None` if this family can't emit it.
+	/// Every element that can serve `codec` in this family, best first. Validate each one
+	/// ([`GstElement::fits_version`], then [`probe_pipeline`] on its fragment) and stream with
+	/// the first that works: which one that is depends on the GPU, its firmware, the driver and
+	/// the GStreamer version. Empty = this family can't emit the codec.
+	///
+	/// Unlike [`Self::element`] / [`Self::codecs`] this includes AV1, whose fragments need an
+	/// access-unit handler ([`needs_packetizer`]).
+	pub fn elements(self, codec: VCodec) -> &'static [GstElement] {
+		use Props::*;
+		macro_rules! list {
+			($($name:literal $props:ident $since:expr),+) => {{
+				const L: &[GstElement] =
+					&[$(GstElement { name: $name, props: $props, since: $since }),+];
+				L
+			}};
+		}
+		match (self, codec) {
+			(Self::Mpp, VCodec::H264) => list!["mpph264enc" Mpp None],
+			(Self::Mpp, VCodec::H265) => list!["mpph265enc" Mpp None],
+			(Self::Vaapi, VCodec::H264) => list!["vaapih264enc" Vaapi None],
+			(Self::Vaapi, VCodec::H265) => list!["vaapih265enc" Vaapi None],
+			// Intel's fixed-function (VDEnc) entry point first: several times faster than the
+			// shader encoder behind `vah26Xenc`, and the only one on Arc A-series and with the
+			// free-kernel media driver. No other vendor registers the `lp` elements. Its CBR
+			// needs the HuC firmware, so the probe has to run the CBR fragment (it does).
+			(Self::Va, VCodec::H264) => list!["vah264lpenc" Va None, "vah264enc" Va None],
+			(Self::Va, VCodec::H265) => list!["vah265lpenc" Va None, "vah265enc" Va None],
+			(Self::Va, VCodec::Av1) => {
+				list!["vaav1lpenc" VaAv1 Some((1, 24)), "vaav1enc" VaAv1 Some((1, 24))]
+			}
+			// `nvh26Xenc` passes the old preset GUIDs to the driver up to GStreamer 1.24, and
+			// new drivers no longer know them. 1.24 has the P1-P7 presets on `nvcudah26Xenc`;
+			// 1.26 rewrote `nvh26Xenc` on that code and dropped the `nvcuda` names.
+			(Self::Nv, VCodec::H264) => list![
+				"nvh264enc" Nv Some((1, 26)),
+				"nvcudah264enc" NvCuda Some((1, 24)),
+				"nvh264enc" NvLegacy None
+			],
+			(Self::Nv, VCodec::H265) => list![
+				"nvh265enc" Nv Some((1, 26)),
+				"nvcudah265enc" NvCuda Some((1, 24)),
+				"nvh265enc" NvLegacy None
+			],
+			(Self::Nv, VCodec::Av1) => list!["nvav1enc" Nv Some((1, 26))],
+			(Self::X264, VCodec::H264) => list!["x264enc" X264 None],
+			// No Rockchip AV1 encoder, no gstreamer-vaapi one, no realtime software HEVC / AV1.
+			(Self::Mpp | Self::Vaapi, VCodec::Av1) | (Self::X264, VCodec::H265 | VCodec::Av1) => &[],
+		}
+	}
+
+	/// The codecs [`Self::elements`] knows an element for (AV1 included), best-supported first.
+	pub fn all_codecs(self) -> &'static [VCodec] {
+		match self {
+			Self::Va | Self::Nv => &[VCodec::H264, VCodec::H265, VCodec::Av1],
+			_ => self.codecs(),
+		}
+	}
+
+	/// The family's baseline gst element for a codec, or `None` if it has none that sends its
+	/// own RTP. [`Self::elements`] lists every candidate (low-power, new NVENC, AV1).
 	pub fn element(self, codec: VCodec) -> Option<&'static str> {
 		Some(match (self, codec) {
 			(Self::Mpp, VCodec::H264) => "mpph264enc",
@@ -58,11 +118,11 @@ impl GstEncoder {
 			(Self::Nv, VCodec::H264) => "nvh264enc",
 			(Self::Nv, VCodec::H265) => "nvh265enc",
 			(Self::X264, VCodec::H264) => "x264enc",
-			_ => return None, // no AV1 elements modeled; no software HEVC
+			_ => return None, // AV1 only through `elements`; no software HEVC
 		})
 	}
 
-	/// The codecs this family can emit (static set; runtime presence is probed).
+	/// The codecs [`Self::element`] covers (static set; runtime presence is probed).
 	pub fn codecs(self) -> &'static [VCodec] {
 		match self {
 			Self::X264 => &[VCodec::H264],
@@ -104,10 +164,168 @@ pub fn from_wire_id(id: &str) -> Option<GstEncoder> {
 	}
 }
 
-/// Build the encoder→parser→RTP-payloader fragment, or `None` for an impossible
-/// (family, codec) pair. Low-latency knobs mirror the ffmpeg path: no B-frames,
-/// ~1 s GOP, CBR-ish target bitrate, headers re-sent so a mid-stream join recovers
-/// (`header-mode=each-idr` on MPP, `config-interval=1` on the payloader).
+/// The property vocabulary of a [`GstElement`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Props {
+	Mpp,
+	Vaapi,
+	Va,
+	VaAv1,
+	/// `nvh26Xenc` / `nvav1enc` since GStreamer 1.26.
+	Nv,
+	/// `nvcudah26Xenc` of GStreamer 1.24.
+	NvCuda,
+	/// `nvh26Xenc` up to GStreamer 1.24 (still parsed by later ones).
+	NvLegacy,
+	X264,
+}
+
+/// One concrete encoder element of a family ([`GstEncoder::elements`]): its name, the property
+/// set it understands and the plugin version that brought them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GstElement {
+	name: &'static str,
+	props: Props,
+	since: Option<(u32, u32)>,
+}
+
+impl GstElement {
+	/// The element's factory name.
+	pub fn name(&self) -> &'static str {
+		self.name
+	}
+
+	/// Intel's fixed-function low-power encoder.
+	pub fn is_low_power(&self) -> bool {
+		self.name.ends_with("lpenc")
+	}
+
+	/// The oldest plugin version whose element of this name takes this entry's properties.
+	pub fn min_version(&self) -> Option<(u32, u32)> {
+		self.since
+	}
+
+	/// Whether an installed plugin of `version` ([`plugin_version`]) can run this entry.
+	/// `None` (not readable) counts as yes: the probe has the last word.
+	pub fn fits_version(&self, version: Option<(u32, u32)>) -> bool {
+		match (self.since, version) {
+			(Some(need), Some(have)) => have >= need,
+			_ => true,
+		}
+	}
+
+	/// The encoder fragment for this element: encoder → parser → RTP payloader for H.264 /
+	/// HEVC, encoder → raw OBUs for AV1 ([`needs_packetizer`]). Low-latency knobs mirror the
+	/// ffmpeg path: no B-frames, ~1 s GOP, CBR target bitrate, headers re-sent so a mid-stream
+	/// join recovers. `recovery` as in [`encoder_fragment_with`].
+	pub fn fragment(&self, bitrate_kbps: u32, fps: u32, recovery: LossRecovery) -> String {
+		let element = self.name;
+		let key_int = match recovery {
+			LossRecovery::Normal => fps.max(1),
+			LossRecovery::ShortGop | LossRecovery::IntraRefresh => (fps / 2).max(1),
+		};
+		let x264_refresh = if recovery == LossRecovery::IntraRefresh {
+			" intra-refresh=true"
+		} else {
+			""
+		};
+		// `name=venc`: the in-process Wayland capture (`capture.rs`) finds the encoder by this
+		// name to change its bitrate live and force key units on request.
+		let enc_props = match self.props {
+			// MPP wants absolute bits/s; gop=-1 means "fps", but pin it to the key interval.
+			// Verified live on an Orange Pi 5 (gst 1.20): bps / gop / header-mode all apply.
+			Props::Mpp => format!(
+				"{element} name=venc bps={bps} gop={key_int} header-mode=each-idr",
+				bps = (bitrate_kbps.max(1) as u64 * 1000).min(u32::MAX as u64) as u32
+			),
+			// vaapih26Xenc: bitrate in kbit/s; CBR; keyframe-period analog of key-int.
+			Props::Vaapi => format!(
+				"{element} name=venc rate-control=cbr bitrate={bitrate_kbps} keyframe-period={key_int}"
+			),
+			// vah26X(lp)enc: bitrate in kbit/s (live-changeable); CBR; key-int-max; no B-frames.
+			// Verified on an AMD Cezanne iGPU (Mesa radeonsi, gst 1.28).
+			Props::Va => format!(
+				"{element} name=venc rate-control=cbr bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0"
+			),
+			// vaav1(lp)enc has no `b-frames`: hierarchical-level=1 is its "no future
+			// references" switch (the default reorders inside 32-frame groups).
+			Props::VaAv1 => format!(
+				"{element} name=venc rate-control=cbr bitrate={bitrate_kbps} key-int-max={key_int} hierarchical-level=1"
+			),
+			// P4 + low-latency tuning is what 1.26 itself turns `low-latency-hq` into (H.264).
+			Props::Nv => format!(
+				"{element} name=venc preset=p4 tune=low-latency rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} zerolatency=true"
+			),
+			Props::NvCuda => format!(
+				"{element} name=venc preset=p4 tune=low-latency rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} zero-reorder-delay=true"
+			),
+			// bitrate in kbit/s; zerolatency preset + CBR; gop-size.
+			Props::NvLegacy => format!(
+				"{element} name=venc preset=low-latency-hq rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} zerolatency=true"
+			),
+			Props::X264 => format!(
+				"{element} name=venc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={key_int} bframes=0{x264_refresh}"
+			),
+		};
+		let (parse, pay) = match element {
+			e if e.contains("av1") => return format!("{enc_props} ! {AV1_TU_CAPS}"),
+			e if e.contains("h265") => ("h265parse", "rtph265pay"),
+			_ => ("h264parse", "rtph264pay"),
+		};
+		// `mtu` = whole RTP packet, sized to fit a 1280-byte overlay / relay MTU after the
+		// session framing (see `service::media::RTP_MAX_PACKET`).
+		format!(
+			"{enc_props} ! {parse} ! {pay} config-interval=1 pt=96 mtu={}",
+			crate::service::media::RTP_MAX_PACKET
+		)
+	}
+}
+
+/// The `major.minor` plugin version in `gst-inspect-1.0 <element>` output (its "Version" line;
+/// run it with `LC_ALL=C`), for [`GstElement::fits_version`].
+pub fn plugin_version(inspect_output: &str) -> Option<(u32, u32)> {
+	inspect_output.lines().find_map(|l| {
+		let mut words = l.split_whitespace();
+		if words.next()? != "Version" {
+			return None;
+		}
+		let mut nums = words.next()?.split('.');
+		Some((nums.next()?.parse().ok()?, nums.next()?.parse().ok()?))
+	})
+}
+
+/// How an AV1 fragment ends: one temporal unit per buffer, every OBU with its size field.
+///
+/// Not `rtpav1pay`: it follows the AV1 RTP spec and strips the OBU size fields, while Pulsar's
+/// clients (desktop renderer, mobile) rebuild the temporal unit by joining the payload bytes and
+/// need those fields to find the OBUs. They also read its aggregation header differently from
+/// each other, so the host has to send the framing of `pulsar-capture`'s `send_av1_tu` (header
+/// byte 0, length-prefixed chunks of the unchanged temporal unit).
+const AV1_TU_CAPS: &str = "video/x-av1,stream-format=obu-stream,alignment=tu";
+
+/// Name of the sink that hands out access units ([`needs_packetizer`]).
+pub const AU_SINK_NAME: &str = "ausink";
+
+/// Whether this fragment (or whole pipeline description) puts out bare access units that the
+/// app must packetize, instead of RTP. The pipeline builders then end in a handoff sink, not in
+/// `udpsink`, and only the in-process runners can run it, given an access-unit handler
+/// (`capture::start_pipeline_with_au`, `capture::start_full_with_au`).
+pub fn needs_packetizer(desc: &str) -> bool {
+	desc.contains(AV1_TU_CAPS)
+}
+
+/// The sink a stream pipeline ends in: RTP to `ip:port`, or the access-unit handoff.
+fn stream_sink(fragment: &str, ip: &str, port: u16) -> String {
+	if needs_packetizer(fragment) {
+		format!("fakesink name={AU_SINK_NAME} sync=false signal-handoffs=true")
+	} else {
+		format!("udpsink host={ip} port={port} sync=false")
+	}
+}
+
+/// Build the encoder→parser→RTP-payloader fragment of the family's baseline element
+/// ([`GstEncoder::element`]), or `None` for an impossible (family, codec) pair. The other
+/// candidates of a family ([`GstEncoder::elements`]) build theirs with [`GstElement::fragment`].
 pub fn encoder_fragment(
 	enc: GstEncoder,
 	codec: VCodec,
@@ -127,53 +345,10 @@ pub fn encoder_fragment_with(
 	fps: u32,
 	recovery: LossRecovery,
 ) -> Option<String> {
-	let element = enc.element(codec)?;
-	let key_int = match recovery {
-		LossRecovery::Normal => fps.max(1),
-		LossRecovery::ShortGop | LossRecovery::IntraRefresh => (fps / 2).max(1),
-	};
-	let x264_refresh = if recovery == LossRecovery::IntraRefresh {
-		" intra-refresh=true"
-	} else {
-		""
-	};
-	// `name=venc`: the in-process Wayland capture (`capture.rs`) finds the encoder by this
-	// name to change its bitrate live and force key units on request.
-	let enc_props = match enc {
-		// MPP wants absolute bits/s; gop=-1 means "fps", but pin it to the key interval.
-		// Verified live on an Orange Pi 5 (gst 1.20): bps / gop / header-mode all apply.
-		GstEncoder::Mpp => format!(
-			"{element} name=venc bps={bps} gop={key_int} header-mode=each-idr",
-			bps = (bitrate_kbps.max(1) as u64 * 1000).min(u32::MAX as u64) as u32
-		),
-		// vaapih26Xenc: bitrate in kbit/s; CBR; keyframe-period analog of key-int.
-		GstEncoder::Vaapi => format!(
-			"{element} name=venc rate-control=cbr bitrate={bitrate_kbps} keyframe-period={key_int}"
-		),
-		// vah26Xenc: bitrate in kbit/s (live-changeable); CBR; key-int-max; no B-frames.
-		// Verified on an AMD Cezanne iGPU (Mesa radeonsi, gst 1.28).
-		GstEncoder::Va => format!(
-			"{element} name=venc rate-control=cbr bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0"
-		),
-		// nvh26Xenc: bitrate in kbit/s; zerolatency preset + CBR; gop-size.
-		GstEncoder::Nv => format!(
-			"{element} name=venc preset=low-latency-hq rc-mode=cbr bitrate={bitrate_kbps} gop-size={key_int} zerolatency=true"
-		),
-		GstEncoder::X264 => format!(
-			"{element} name=venc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={key_int} bframes=0{x264_refresh}"
-		),
-	};
-	let (parse, pay) = match codec {
-		VCodec::H264 => ("h264parse", "rtph264pay"),
-		VCodec::H265 => ("h265parse", "rtph265pay"),
-		VCodec::Av1 => return None,
-	};
-	// `mtu` = whole RTP packet, sized to fit a 1280-byte overlay / relay MTU after the
-	// session framing (see `service::media::RTP_MAX_PACKET`).
-	Some(format!(
-		"{enc_props} ! {parse} ! {pay} config-interval=1 pt=96 mtu={}",
-		crate::service::media::RTP_MAX_PACKET
-	))
+	let name = enc.element(codec)?;
+	// The last entry of that name: for `nvh26Xenc` the preset every GStreamer version parses.
+	let el = enc.elements(codec).iter().rev().find(|e| e.name == name)?;
+	Some(el.fragment(bitrate_kbps, fps, recovery))
 }
 
 /// Full Wayland (portal/PipeWire) pipeline: capture → bounded leaky queue (drop stale
@@ -192,8 +367,8 @@ pub enum WaylandConvert {
 	/// (`n-threads=0` = one slice per core; the element default is ONE thread, an fps ceiling
 	/// at 1440p/4K 120 and worse on ARM64 hosts).
 	Cpu,
-	/// `vapostproc` (the `va` plugin) on the GPU, straight into the VA surfaces `vah26Xenc`
-	/// encodes without a copy. Whether the frames also arrive as DMA-BUF is up to the stack:
+	/// `vapostproc` (the `va` plugin) on the GPU, straight into the VA surfaces the `va`
+	/// encoders encode without a copy. Whether the frames also arrive as DMA-BUF is up to the stack:
 	/// a `pipewiresrc` / PipeWire pair that negotiates DMA-BUF caps (GStreamer 1.24+ with
 	/// `DMA_DRM`) hands the compositor's buffer to `vapostproc` with no CPU touch at all; an
 	/// older one sends SHM frames that `vapostproc` uploads (4 B/px, no CPU colour conversion
@@ -209,7 +384,7 @@ pub enum WaylandConvert {
 /// upstream), `nvh26Xenc` and software x264 keep the CPU path.
 pub fn wayland_convert_for(fragment: &str) -> WaylandConvert {
 	match fragment.split_whitespace().next() {
-		Some(e) if e.starts_with("vah26") => WaylandConvert::Va,
+		Some(e) if e.starts_with("vah26") || e.starts_with("vaav1") => WaylandConvert::Va,
 		_ => WaylandConvert::Cpu,
 	}
 }
@@ -252,6 +427,7 @@ pub fn wayland_pipeline_conv(
 			 ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h},pixel-aspect-ratio=1/1 "
 		),
 	};
+	let sink = stream_sink(fragment, ip, port);
 	// NB: keep autoconnect at its default (true). It sets PW_STREAM_FLAG_AUTOCONNECT, which is
 	// what actually LINKS pipewiresrc to the `path` node — with autoconnect=false the stream
 	// connects to PipeWire but never links to node `path`, so it sits SUSPENDED and no frames
@@ -265,7 +441,7 @@ pub fn wayland_pipeline_conv(
 		"pipewiresrc fd={fd} path={node_id} min-buffers=1 do-timestamp=true keepalive-time=1000 \
 		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
 		 ! {convert}! {fragment} \
-		 ! udpsink host={ip} port={port} sync=false"
+		 ! {sink}"
 	)
 }
 
@@ -288,6 +464,7 @@ pub fn x11_pipeline(
 	direct_bgrx: bool,
 	region: Option<(i32, i32, u32, u32)>,
 ) -> String {
+	let sink = stream_sink(fragment, ip, port);
 	let fps = fps.max(1);
 	// Multi-monitor: ximagesrc captures the whole X root by default; constrain it to the
 	// selected monitor's rectangle with startx/starty/endx/endy (inclusive end coords).
@@ -330,7 +507,7 @@ pub fn x11_pipeline(
 		"ximagesrc display-name={display}{region} use-damage={damage} show-pointer=true \
 		 {rate}{convert}\
 		 ! {fragment} \
-		 ! udpsink host={ip} port={port} sync=false"
+		 ! {sink}"
 	)
 }
 
@@ -349,6 +526,7 @@ pub fn x11_window_pipeline(
 	port: u16,
 ) -> String {
 	let fps = fps.max(1);
+	let sink = stream_sink(fragment, ip, port);
 	let (w, h) = ((width.max(2)) & !1, (height.max(2)) & !1);
 	format!(
 		"ximagesrc display-name={display} xid={xid} use-damage=0 show-pointer=true \
@@ -356,7 +534,7 @@ pub fn x11_window_pipeline(
 		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
 		 ! videoconvert n-threads=0 ! videoscale n-threads=0 ! {ENCODER_INPUT_CAPS},width={w},height={h},pixel-aspect-ratio=1/1 \
 		 ! {fragment} \
-		 ! udpsink host={ip} port={port} sync=false"
+		 ! {sink}"
 	)
 }
 
@@ -383,12 +561,13 @@ pub fn x11_window_pipeline(
 /// remote-desktop sessions keep the ximagesrc path, which composites the cursor.
 pub fn kms_pipeline(fps: u32, fragment: &str, ip: &str, port: u16) -> String {
 	let fps = fps.max(1);
+	let sink = stream_sink(fragment, ip, port);
 	format!(
 		"kmssrc driver-name=rockchip dma-feature=true sync-fb=false \
 		 ! video/x-raw(memory:DMABuf),format=BGRx,framerate={fps}/1 \
 		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
 		 ! {fragment} \
-		 ! udpsink host={ip} port={port} sync=false"
+		 ! {sink}"
 	)
 }
 

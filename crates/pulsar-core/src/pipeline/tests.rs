@@ -664,9 +664,165 @@ fn gst_fragment_va_matches_verified_pipeline() {
 
 #[test]
 fn gst_fragment_rejects_impossible_pairs() {
-	// Software HEVC stays off (same policy as the ffmpeg path); no AV1 elements modeled.
+	// Software HEVC stays off (same policy as the ffmpeg path); no Rockchip AV1 encoder.
 	assert!(gst::encoder_fragment(gst::GstEncoder::X264, VCodec::H265, 8000, 60).is_none());
 	assert!(gst::encoder_fragment(gst::GstEncoder::Mpp, VCodec::Av1, 8000, 60).is_none());
+	// A caller of the plain builders expects RTP out: AV1 is only offered through `elements`.
+	for enc in gst::GstEncoder::PRIORITY {
+		assert!(gst::encoder_fragment(enc, VCodec::Av1, 8000, 60).is_none());
+		assert!(!enc.codecs().contains(&VCodec::Av1));
+	}
+}
+
+/// Every (family, codec, element) of the module.
+fn all_gst_elements() -> Vec<(gst::GstEncoder, VCodec, gst::GstElement)> {
+	let mut out = Vec::new();
+	for enc in gst::GstEncoder::PRIORITY {
+		for codec in [VCodec::H264, VCodec::H265, VCodec::Av1] {
+			out.extend(enc.elements(codec).iter().map(|e| (enc, codec, *e)));
+		}
+	}
+	out
+}
+
+fn element_names(enc: gst::GstEncoder, codec: VCodec) -> Vec<&'static str> {
+	enc.elements(codec).iter().map(|e| e.name()).collect()
+}
+
+#[test]
+fn gst_elements_cover_the_plain_api_and_put_the_better_encoder_first() {
+	use gst::GstEncoder::*;
+	for enc in gst::GstEncoder::PRIORITY {
+		for codec in [VCodec::H264, VCodec::H265, VCodec::Av1] {
+			let names = element_names(enc, codec);
+			assert_eq!(enc.all_codecs().contains(&codec), !names.is_empty(), "{enc:?} {codec:?}");
+			if let Some(base) = enc.element(codec) {
+				assert!(names.contains(&base), "{enc:?} {codec:?}: {names:?}");
+			}
+		}
+	}
+	assert_eq!(element_names(Va, VCodec::H264), ["vah264lpenc", "vah264enc"]);
+	assert_eq!(element_names(Va, VCodec::H265), ["vah265lpenc", "vah265enc"]);
+	assert_eq!(element_names(Va, VCodec::Av1), ["vaav1lpenc", "vaav1enc"]);
+	assert_eq!(element_names(Nv, VCodec::Av1), ["nvav1enc"]);
+	assert!(Va.elements(VCodec::H265)[0].is_low_power() && !Va.elements(VCodec::H265)[1].is_low_power());
+	// The `va` plugin serves the VA-API entry where it exists; gstreamer-vaapi after it.
+	let at = |e| gst::GstEncoder::PRIORITY.iter().position(|x| *x == e).unwrap();
+	assert!(at(Va) < at(Vaapi) && at(Vaapi) < at(X264));
+	assert_eq!(gst::GstEncoder::PRIORITY.last(), Some(&X264));
+}
+
+/// The low-power encoders are the same classes with the same properties, and are probed with
+/// the CBR the stream uses (their CBR is what needs the HuC firmware).
+#[test]
+fn gst_low_power_fragment_only_changes_the_element() {
+	use crate::service::LossRecovery::Normal;
+	for codec in [VCodec::H264, VCodec::H265, VCodec::Av1] {
+		let [lp, full] = gst::GstEncoder::Va.elements(codec) else { panic!("two va elements") };
+		let f = lp.fragment(8000, 60, Normal);
+		assert!(f.contains("rate-control=cbr bitrate=8000 key-int-max=60"), "{f}");
+		assert_eq!(f.replacen(lp.name(), full.name(), 1), full.fragment(8000, 60, Normal));
+		assert_eq!(gst::wayland_convert_for(&f), gst::WaylandConvert::Va, "{f}");
+	}
+	// pulsar-desktop PR #32 swaps the element name inside the plain fragment: same result.
+	let base = gst::encoder_fragment(gst::GstEncoder::Va, VCodec::H265, 8000, 60).unwrap();
+	assert_eq!(
+		base.replacen("vah265enc", "vah265lpenc", 1),
+		gst::GstEncoder::Va.elements(VCodec::H265)[0].fragment(8000, 60, Normal)
+	);
+}
+
+#[test]
+fn gst_nvenc_preset_follows_the_plugin_version() {
+	use crate::service::LossRecovery::Normal;
+	let first_for = |codec, v| {
+		let e = gst::GstEncoder::Nv.elements(codec).iter().find(|e| e.fits_version(Some(v))).unwrap();
+		e.fragment(8000, 60, Normal)
+	};
+	for (codec, x) in [(VCodec::H264, "h264"), (VCodec::H265, "h265")] {
+		for v in [(1, 26), (1, 28), (2, 0)] {
+			let f = first_for(codec, v);
+			assert!(f.starts_with(&format!("nv{x}enc name=venc preset=p4 tune=low-latency rc-mode=cbr ")), "{f}");
+			assert!(f.contains(" zerolatency=true "), "{f}");
+		}
+		let f = first_for(codec, (1, 24));
+		assert!(f.starts_with(&format!("nvcuda{x}enc name=venc preset=p4 tune=low-latency rc-mode=cbr ")), "{f}");
+		assert!(f.contains(" zero-reorder-delay=true "), "{f}");
+		for v in [(1, 20), (1, 22)] {
+			let f = first_for(codec, v);
+			assert!(f.starts_with(&format!("nv{x}enc name=venc preset=low-latency-hq ")), "{f}");
+		}
+		// The plain API keeps the preset name that parses on every version.
+		assert!(gst::encoder_fragment(gst::GstEncoder::Nv, codec, 8000, 60).unwrap().contains("preset=low-latency-hq"));
+	}
+	// An unreadable version leaves the decision to the probe.
+	assert!(all_gst_elements().iter().all(|(.., e)| e.fits_version(None)));
+}
+
+#[test]
+fn gst_plugin_version_is_read_from_inspect_output() {
+	let out = "Factory Details:\n  Rank                     primary + 1 (257)\n  Long-name                NVENC\n\n\
+		Plugin Details:\n  Name                     nvcodec\n  Version                  1.24.2\n  License                  LGPL\n";
+	assert_eq!(gst::plugin_version(out), Some((1, 24)));
+	assert_eq!(gst::plugin_version("  Version                  1.26.0.1\n"), Some((1, 26)));
+	assert_eq!(gst::plugin_version("  Version                  git\n"), None);
+	assert_eq!(gst::plugin_version("No such element or plugin 'nvh264enc'"), None);
+}
+
+/// AV1 leaves the pipeline as whole temporal units for the app's packetizer, never through
+/// `udpsink` (bare OBUs) or `rtpav1pay` (strips the OBU sizes the clients need).
+#[test]
+fn gst_av1_goes_to_the_access_unit_sink() {
+	use crate::service::LossRecovery::Normal;
+	for (enc, codec, e) in all_gst_elements() {
+		let f = e.fragment(8000, 60, Normal);
+		let av1 = codec == VCodec::Av1;
+		assert_eq!(gst::needs_packetizer(&f), av1, "{enc:?} {f}");
+		assert_eq!(f.contains("rtp"), !av1, "{f}");
+		for desc in [
+			gst::wayland_pipeline(7, 42, &f, "10.0.0.5", 9000),
+			gst::wayland_pipeline_conv(7, 42, &f, "10.0.0.5", 9000, Some((1280, 720)), gst::wayland_convert_for(&f)),
+			gst::x11_pipeline(":0", 60, &f, "10.0.0.5", 9000, false, None),
+			gst::x11_window_pipeline(":0", 5, 60, (1280, 720), &f, "10.0.0.5", 9000),
+		] {
+			assert_eq!(gst::needs_packetizer(&desc), av1, "{desc}");
+			let sink = if av1 {
+				"! fakesink name=ausink sync=false signal-handoffs=true"
+			} else {
+				"! udpsink host=10.0.0.5 port=9000 sync=false"
+			};
+			assert!(desc.ends_with(&format!("{f} {sink}")), "{desc}");
+		}
+	}
+	let va = gst::GstEncoder::Va.elements(VCodec::Av1)[1].fragment(8000, 60, Normal);
+	assert_eq!(
+		va,
+		"vaav1enc name=venc rate-control=cbr bitrate=8000 key-int-max=60 hierarchical-level=1 \
+		 ! video/x-av1,stream-format=obu-stream,alignment=tu"
+	);
+}
+
+/// The probe feeds an encoder exactly the raw caps the CPU-convert stream pipelines feed it.
+#[test]
+fn gst_probe_and_streams_share_the_encoder_input_caps() {
+	use crate::service::LossRecovery::Normal;
+	// The caps segment right before the encoder, without a stream's fixed output size.
+	fn input(desc: &str, f: &str) -> String {
+		let before = desc.split(&format!(" ! {f}")).next().unwrap();
+		before.rsplit(" ! ").next().unwrap().split(",width=").next().unwrap().trim().to_string()
+	}
+	for (.., e) in all_gst_elements() {
+		let f = e.fragment(8000, 60, Normal);
+		assert_eq!(input(&gst::probe_pipeline(&f), &f), gst::ENCODER_INPUT_CAPS);
+		for desc in [
+			gst::wayland_pipeline(7, 42, &f, "10.0.0.5", 9000),
+			gst::x11_pipeline(":0", 60, &f, "10.0.0.5", 9000, false, None),
+			gst::x11_window_pipeline(":0", 5, 60, (1281, 721), &f, "10.0.0.5", 9000),
+		] {
+			assert_eq!(input(&desc, &f), gst::ENCODER_INPUT_CAPS, "{desc}");
+		}
+	}
+	assert!(gst::ENCODER_INPUT_CAPS.contains("format=NV12"));
 }
 
 #[test]
@@ -1140,6 +1296,8 @@ fn gst_conversions_pin_bt709() {
 	for desc in [
 		gst::wayland_pipeline(3, 42, frag, "10.0.0.5", 9000),
 		gst::probe_pipeline(frag),
+		gst::x11_pipeline(":0", 60, frag, "10.0.0.5", 9000, false, None),
+		gst::x11_window_pipeline(":0", 5, 60, (1280, 720), frag, "10.0.0.5", 9000),
 	] {
 		assert!(desc.contains("video/x-raw,format=NV12,colorimetry=bt709"), "{desc}");
 	}
