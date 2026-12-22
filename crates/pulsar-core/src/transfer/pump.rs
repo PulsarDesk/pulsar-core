@@ -1385,15 +1385,16 @@ impl Pump {
 				store::discard(&dir, &self.key, id);
 			}
 		}
-		if let Some(s) = self.known.get(id) {
+		let job = self.known.get(id).map(|s| s.job.clone());
+		self.settle(id, why);
+		if let Some(job) = job {
 			let state = if why.resumable() {
 				State::Paused(why)
 			} else {
 				State::Failed(why)
 			};
-			self.tell(&s.job, state);
+			self.tell(&job, state);
 		}
-		self.settle(id, why);
 	}
 
 	/// The first record of a pipe says what it is for.
@@ -1654,9 +1655,7 @@ impl Pump {
 				let job = Job::load(dir, &id).filter(|j| j.peer == self.key);
 				match (asked, job) {
 					(Some(a), Some(_)) => {
-						Job::update(dir, &self.key, &id, |j| {
-							(j.paused, j.why, j.asked) = (true, None, a.question.folders);
-						});
+						store::wait_for_answer(dir, &self.key, &id, &a.question.folders);
 					}
 					(None, None) if !self.known.contains_key(&id) => {
 						self.asking.insert(id.clone());
@@ -1672,16 +1671,8 @@ impl Pump {
 
 	/// A transfer stopped: does its job stay?
 	fn settle(&mut self, id: &str, why: Reason) {
-		let dir = &self.config.state_dir;
-		if !Job::load(dir, id).is_some_and(|j| j.peer == self.key) {
-			return;
-		}
-		if !why.resumable() {
-			Job::remove(dir, id);
+		if store::settle(&self.config.state_dir, &self.key, id, Some(why)) {
 			self.known.remove(id);
-		} else if why != Reason::Disconnected {
-			// Something has to change first; the user continues it.
-			set_paused(dir, &self.key, id, Some(why));
 		}
 	}
 

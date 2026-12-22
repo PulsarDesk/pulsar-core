@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, Notify};
 
-use super::store::Progress;
+use super::store::{self, Progress};
 use super::wire::{Control, Problem, Record, Records};
 use super::{Config, Question, Reason, State, Status, PROBLEMS_KEPT, SAVED_KEPT};
 
@@ -247,6 +247,9 @@ impl Reporter {
 			let s = &mut self.status;
 			let (name, outgoing) = (s.name.clone(), s.outgoing);
 			(s.state, s.bytes_per_s, s.question) = (State::Waiting, 0, Some(question.clone()));
+			if question.answer_here {
+				store::wait_for_answer(&self.config.state_dir, &s.peer, &s.id, &question.folders);
+			}
 			Asked {
 				question,
 				name,
@@ -256,6 +259,9 @@ impl Reporter {
 			self.tell();
 			return End::Asked { told: self.modern };
 		}
+		// First on disk, then told: the app may look there at once, or end.
+		let dir = &self.config.state_dir;
+		store::settle(dir, &self.status.peer, &self.status.id, r.err());
 		match r {
 			Ok(()) => {
 				self.set(State::Done);

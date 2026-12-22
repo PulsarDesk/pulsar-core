@@ -101,10 +101,17 @@ async fn what_is_unfinished_is_told_at_the_start() {
 	r.h.file("b.bin", 30_000_000);
 	let up = r.up().send(vec![Source::path(r.c.src().join("Game"))], "");
 	let down = r.up().fetch("b.bin", false, r.c.saved());
-	until("it runs", SOON, || r.h.bytes(&up) > 5_000_000).await;
-	r.up().pause(&up);
-	until("it runs", SOON, || r.c.bytes(&down) > 5_000_000).await;
-	r.up().pause(&down);
+	// Each at once: the other one gets the whole link as soon as one stands still.
+	tokio::join!(
+		async {
+			until("up runs", SOON, || r.h.bytes(&up) > 5_000_000).await;
+			r.up().pause(&up);
+		},
+		async {
+			until("down runs", SOON, || r.c.bytes(&down) > 5_000_000).await;
+			r.up().pause(&down);
+		}
+	);
 	let why = State::Paused(Reason::Paused);
 	until("paused", SOON, || r.c.is(&up, why) && r.c.is(&down, why)).await;
 	let (sent, got) = (r.c.bytes(&up), r.c.bytes(&down));

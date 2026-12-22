@@ -204,6 +204,33 @@ pub fn sources(job: &Job, config: &Config) -> Result<Vec<Source>, Reason> {
 	sources.iter().map(one).collect()
 }
 
+/// A transfer ended (`None`: it is complete). Its job goes, and `true` is returned, unless it can go on:
+/// by itself after a lost connection, else when the user says so.
+pub fn settle(dir: &Path, peer: &str, id: &str, why: Option<Reason>) -> bool {
+	if !Job::load(dir, id).is_some_and(|j| j.peer == peer) {
+		return false;
+	}
+	match why.filter(|w| w.resumable()) {
+		None => {
+			Job::remove(dir, id);
+			return true;
+		}
+		Some(Reason::Disconnected) => {}
+		// Something has to change first.
+		why => {
+			Job::update(dir, peer, id, |j| (j.paused, j.why) = (true, why));
+		}
+	}
+	false
+}
+
+/// Kept until the answer comes, also over a restart.
+pub fn wait_for_answer(dir: &Path, peer: &str, id: &str, folders: &[String]) {
+	Job::update(dir, peer, id, |j| {
+		(j.paused, j.why, j.asked) = (true, None, folders.to_vec());
+	});
+}
+
 impl Job {
 	pub fn new(peer: String, name: String, what: What) -> Self {
 		Self {
