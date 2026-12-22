@@ -11,16 +11,16 @@ use pulsar_core::transfer::{self, stored, Config, Peer, Reason, Source, State, S
 use super::*;
 
 /// One side's folders, settings, and what its app was told.
-struct Side {
-	dir: PathBuf,
+pub struct Side {
+	pub dir: PathBuf,
 	seen: Arc<Mutex<BTreeMap<String, Status>>>,
 	states: Arc<Mutex<Vec<State>>>,
-	config: Config,
+	pub config: Config,
 }
 
 impl Side {
 	/// Takes whatever comes into `saved`; shares everything below `src`.
-	fn new(name: &str) -> Self {
+	pub fn new(name: &str) -> Self {
 		let dir = std::env::temp_dir().join(format!("pulsar-e2e-{}-{name}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&dir);
 		for d in ["src", "saved"] {
@@ -48,24 +48,24 @@ impl Side {
 		}
 	}
 
-	fn src(&self) -> PathBuf {
+	pub fn src(&self) -> PathBuf {
 		self.dir.join("src")
 	}
-	fn saved(&self) -> PathBuf {
+	pub fn saved(&self) -> PathBuf {
 		self.dir.join("saved")
 	}
-	fn status(&self, id: &str) -> Option<Status> {
+	pub fn status(&self, id: &str) -> Option<Status> {
 		self.seen.lock().unwrap().get(id).cloned()
 	}
-	fn is(&self, id: &str, state: State) -> bool {
+	pub fn is(&self, id: &str, state: State) -> bool {
 		self.status(id).is_some_and(|s| s.state == state)
 	}
-	fn bytes(&self, id: &str) -> u64 {
+	pub fn bytes(&self, id: &str) -> u64 {
 		self.status(id).map_or(0, |s| s.bytes)
 	}
 
 	/// A file of pseudo-random bytes.
-	fn file(&self, path: &str, len: usize) -> PathBuf {
+	pub fn file(&self, path: &str, len: usize) -> PathBuf {
 		let p = self.src().join(path);
 		std::fs::create_dir_all(p.parent().unwrap()).unwrap();
 		let mut x = len as u64 ^ path.len() as u64 ^ 0x9e37_79b9;
@@ -93,7 +93,7 @@ impl Drop for Side {
 }
 
 /// Everything below a folder: path -> content, `None` for a folder.
-fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+pub fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
 	fn walk(d: &Path, rel: &str, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
 		for e in std::fs::read_dir(d).unwrap().flatten() {
 			let name = format!("{rel}{}", e.file_name().to_string_lossy());
@@ -110,7 +110,7 @@ fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
 	out
 }
 
-fn assert_same(a: &Path, b: &Path) {
+pub fn assert_same(a: &Path, b: &Path) {
 	let (a, b) = (tree(a), tree(b));
 	assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
 	for (name, data) in &a {
@@ -118,22 +118,22 @@ fn assert_same(a: &Path, b: &Path) {
 	}
 }
 
-struct Rig {
-	pair: Pair,
-	host: Host,
-	client: Client,
+pub struct Rig {
+	pub pair: Pair,
+	pub host: Host,
+	pub client: Client,
 	/// Files of the host and of the client.
-	h: Side,
-	c: Side,
+	pub h: Side,
+	pub c: Side,
 }
 
-const STREAM: u32 = 3_000;
+pub const STREAM: u32 = 3_000;
 
-async fn rig(name: &str, seed: u64) -> Rig {
+pub async fn rig(name: &str, seed: u64) -> Rig {
 	rig_with(name, seed, |_, _| {}).await
 }
 
-async fn rig_with(name: &str, seed: u64, change: impl FnOnce(&mut Config, &mut Config)) -> Rig {
+pub async fn rig_with(name: &str, seed: u64, change: impl FnOnce(&mut Config, &mut Config)) -> Rig {
 	let pair = Pair::new(seed, NetworkMode::Auto).await;
 	let (mut h, mut c) = (
 		Side::new(&format!("{name}-h")),
@@ -151,7 +151,7 @@ async fn rig_with(name: &str, seed: u64, change: impl FnOnce(&mut Config, &mut C
 	}
 }
 
-async fn connect(pair: &Pair, c: &Side) -> Client {
+pub async fn connect(pair: &Pair, c: &Side) -> Client {
 	let mut session = pair.connect().await.expect("connect");
 	let r = authenticate(&mut session, "").await.expect("authenticate");
 	assert_eq!(r, AuthOutcome::Accepted);
@@ -159,13 +159,13 @@ async fn connect(pair: &Pair, c: &Side) -> Client {
 }
 
 impl Rig {
-	fn up(&self) -> &Transfers {
+	pub fn up(&self) -> &Transfers {
 		self.client.transfers.as_ref().unwrap()
 	}
-	fn down(&self) -> Transfers {
+	pub fn down(&self) -> Transfers {
 		self.host.transfers.lock().unwrap().clone().unwrap()
 	}
-	async fn done(&self, id: &str, limit: Duration) {
+	pub async fn done(&self, id: &str, limit: Duration) {
 		let end = |s: Option<Status>| s.is_some_and(|s| s.state == State::Done);
 		until("the copy", limit, || {
 			for s in [&self.h, &self.c] {
@@ -178,7 +178,7 @@ impl Rig {
 	}
 }
 
-const LONG: Duration = Duration::from_secs(90);
+pub const LONG: Duration = Duration::from_secs(90);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_arrives_whole_both_ways() {
@@ -277,7 +277,7 @@ async fn the_stream_goes_first_on_a_narrow_link() {
 }
 
 /// Counts the bytes a side writes.
-fn count_writes(c: &mut Config) -> Arc<AtomicU64> {
+pub fn count_writes(c: &mut Config) -> Arc<AtomicU64> {
 	let n = Arc::new(AtomicU64::new(0));
 	let count = n.clone();
 	c.before_write = Some(Arc::new(move |len| {

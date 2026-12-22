@@ -20,6 +20,7 @@ mod s3_network;
 mod s4_paths;
 mod s5_lost_requests;
 mod s6_files;
+mod s7_update;
 mod synth;
 mod world;
 
