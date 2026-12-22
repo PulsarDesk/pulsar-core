@@ -117,6 +117,10 @@ windows-sys = { version = "0.61", features = [
 	"Win32_Storage_FileSystem",
 	"Win32_System_Com",
 	"Win32_UI_Shell",
+	# input/ds5/vhci_win.rs: overlapped DeviceIoControl to the usbip-win2 driver, and
+	# QueryInterruptTime (the clock its filter driver uses as the USB frame number).
+	"Win32_System_IO",
+	"Win32_System_WindowsProgramming",
 	# input/permission.rs: the input desktop's name (UAC prompt / lock screen = Winlogon).
 	"Win32_System_StationsAndDesktops",
 ] }

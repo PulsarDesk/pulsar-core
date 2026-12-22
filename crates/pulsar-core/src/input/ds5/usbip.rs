@@ -848,6 +848,8 @@ struct PacerState {
 struct PacerShared {
 	state: Mutex<PacerState>,
 	wake: Condvar,
+	/// Where the frame number starts; Windows has a clock of its own for that.
+	#[cfg_attr(windows, allow(dead_code))]
 	epoch: Instant,
 }
 
@@ -875,9 +877,17 @@ impl IsoPacer {
 		Self { shared }
 	}
 
-	/// USB frame number: milliseconds since start, 11 bits.
+	/// The USB frame number reported in iso replies.
+	///
+	/// Windows: the same clock usbip-win2's filter driver answers `QueryBusTime` with
+	/// (milliseconds since boot, 32 bits). The driver hands our number to the audio driver as
+	/// the transfer's start frame; one from another clock can make recordings silent (upstream
+	/// issue #200). Elsewhere: milliseconds since start, 11 bits, like a real controller.
 	pub fn frame_number(&self) -> u32 {
-		(self.shared.epoch.elapsed().as_millis() as u32) & 0x7FF
+		#[cfg(windows)]
+		return super::vhci_win::kernel_frame_number();
+		#[cfg(not(windows))]
+		return (self.shared.epoch.elapsed().as_millis() as u32) & 0x7FF;
 	}
 
 	/// Run `job` when `packets` more milliseconds of `stream` have elapsed.

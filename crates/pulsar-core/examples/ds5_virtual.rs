@@ -1,7 +1,7 @@
 //! Plug in a virtual wired DualSense over USB/IP, feed it idle input, and print what the
 //! OS / game sends back (output reports, haptics, speaker, stream and volume changes).
 //!
-//! Needs usbip-win2 and an elevated shell (Windows), or vhci-hcd loaded (Linux:
+//! Needs the usbip-win2 driver (Windows; Pulsar installs it), or vhci-hcd loaded (Linux:
 //! `sudo modprobe vhci-hcd`) and root or the `pulsar-vhci` group (no usbip CLI needed):
 //!
 //! ```text

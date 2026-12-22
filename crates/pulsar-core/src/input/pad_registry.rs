@@ -203,13 +203,13 @@ pub fn hid_is_orphan(hid_id: &str, parent: &ParentState) -> bool {
 /// What to do about a dead owner's USB/IP pad.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UsbipReap {
-	/// `usbip detach -p N`: the vhci port still holds an import of that server.
+	/// Unplug vhci port N: it still holds an import of that server.
 	pub detach: Option<u32>,
-	/// `usbip attach --stop` for the server port (cancels usbip-win2's re-attach attempts).
+	/// Cancel usbip-win2's re-attach attempts to the server port.
 	pub stop_reattach: bool,
 }
 
-/// `imported`: `(vhci port, server tcp port)` of every 127.0.0.1 import in `usbip port`.
+/// `imported`: `(vhci port, server tcp port)` of every 127.0.0.1 import (`attach::local_imports`).
 /// `live`: records of owners that are still running. A port another live Pulsar uses now
 /// (reused ephemeral port) is left alone.
 pub fn usbip_reap(dead: &PadRecord, live: &[PadRecord], imported: &[(u32, u16)]) -> UsbipReap {

@@ -25,6 +25,7 @@ pub mod speaker;
 pub mod usb_audio;
 pub mod usbip;
 pub mod vhci;
+pub mod vhci_win;
 pub mod virtual_pad;
 pub mod wire;
 

@@ -1,23 +1,31 @@
-//! Plug the USB/IP-exported device into the local USB stack with the `usbip` CLI.
+//! Plug the USB/IP-exported device into the local USB stack.
 //!
 //! Ported from ZerkSense5 (MIT, florinp93), `Core/Tools.cs` (`Usbip`).
 //!
-//! - **Windows:** usbip-win2 (`usbip.exe`, looked up as `%ProgramFiles%\USBip\usbip.exe`,
-//!   then on `PATH`). Needs an elevated process.
+//! - **Windows:** usbip-win2's driver, asked directly ([`super::vhci_win`]) when it is the
+//!   version we know; no `usbip.exe` and no elevation needed. Any other version is used
+//!   through the `usbip.exe` it was installed with (`%ProgramFiles%\USBip\usbip.exe`, then
+//!   `PATH`), because the driver's structures change between releases and that tool matches
+//!   its own driver.
 //! - **Linux:** by default no CLI at all: [`super::vhci`] writes vhci-hcd's sysfs
 //!   `attach`/`detach` files directly (root, or the `pulsar-vhci` group via Pulsar's udev
 //!   rule). An explicit `usbip` path still uses the CLI (e.g. a wrapper the admin set up).
+//!
+//! Every step has a time limit: a stuck driver or tool ends in an error, never in a hang.
 //!
 //! CLI: `usbip [--tcp-port N] attach -r 127.0.0.1 -b 1-1`, then `usbip detach -p <port>`.
 //! `--tcp-port` is omitted for the standard port 3240.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use super::usbip::{trace, BUS_ID};
 
 const STANDARD_PORT: u16 = 3240;
+/// How long one `usbip` command may take before it is stopped.
+const CLI_LIMIT: Duration = Duration::from_secs(20);
 
 #[cfg(windows)]
 const EXE: &str = "usbip.exe";
@@ -54,7 +62,7 @@ pub fn locate(explicit: Option<&Path>) -> io::Result<PathBuf> {
 
 fn missing(why: &str) -> io::Error {
 	#[cfg(windows)]
-	let hint = "install usbip-win2 (https://github.com/vadimgrn/usbip-win2)";
+	let hint = "the virtual USB driver (usbip-win2) is not installed; repair it in Pulsar's settings";
 	#[cfg(not(windows))]
 	let hint = "install the usbip tools (linux-tools / usbip package) and load vhci-hcd";
 	io::Error::new(io::ErrorKind::NotFound, format!("usbip: {why}; {hint}"))
@@ -69,7 +77,53 @@ fn run(exe: &Path, args: &[String]) -> io::Result<Output> {
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		cmd.creation_flags(CREATE_NO_WINDOW);
 	}
-	cmd.output()
+	output_within(cmd, CLI_LIMIT)
+}
+
+/// `Command::output` with a time limit; a command still running then is killed.
+fn output_within(mut cmd: Command, limit: Duration) -> io::Result<Output> {
+	use std::io::Read;
+	fn reader(mut r: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let mut b = Vec::new();
+			let _ = r.read_to_end(&mut b);
+			let _ = tx.send(b);
+		});
+		rx
+	}
+	let mut child = cmd
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()?;
+	let out = child.stdout.take().map(reader);
+	let err = child.stderr.take().map(reader);
+	let deadline = Instant::now() + limit;
+	let status = loop {
+		if let Some(s) = child.try_wait()? {
+			break s;
+		}
+		if Instant::now() >= deadline {
+			let _ = child.kill();
+			let _ = child.wait();
+			return Err(io::Error::new(
+				io::ErrorKind::TimedOut,
+				format!("usbip did not finish within {} s", limit.as_secs()),
+			));
+		}
+		std::thread::sleep(Duration::from_millis(10));
+	};
+	// The pipes end with the process; a grandchild that kept them open must not hold us.
+	let get = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
+		rx.and_then(|rx| rx.recv_timeout(Duration::from_secs(1)).ok())
+			.unwrap_or_default()
+	};
+	Ok(Output {
+		status,
+		stdout: get(out),
+		stderr: get(err),
+	})
 }
 
 fn text(o: &Output) -> String {
@@ -215,15 +269,50 @@ pub enum Method {
 	Cli(PathBuf),
 	/// Linux: vhci-hcd's sysfs files, in-process ([`super::vhci`]).
 	Sysfs,
+	/// Windows: usbip-win2's driver at this device interface path ([`super::vhci_win`]).
+	Driver(String),
 }
 
-/// Pick the attach method: `explicit` CLI if given; on Linux the sysfs path; elsewhere the
-/// located `usbip` tool. The error says what is missing (tool, module or permission).
+/// Pick the attach method: `explicit` CLI if given; on Linux the sysfs path; on Windows the
+/// driver itself when it is the version we know, else the installed `usbip.exe`. The error
+/// says what is missing (driver, tool, module or permission).
 pub fn method(explicit: Option<&Path>) -> io::Result<Method> {
-	if explicit.is_some() || !cfg!(target_os = "linux") {
+	if explicit.is_some() {
 		return locate(explicit).map(Method::Cli);
 	}
-	super::vhci::check().map(|()| Method::Sysfs)
+	#[cfg(target_os = "linux")]
+	return super::vhci::check().map(|()| Method::Sysfs);
+	#[cfg(windows)]
+	return windows_method(super::vhci_win::probe(), || locate(None));
+	#[cfg(not(any(windows, target_os = "linux")))]
+	locate(None).map(Method::Cli)
+}
+
+/// The Windows decision behind [`method`]: what the driver said, and the installed tool.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_method(
+	probe: super::vhci_win::Probe,
+	cli: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<Method> {
+	use super::vhci_win::{Probe, KNOWN_VERSION};
+	match probe {
+		Probe::Ready(path) => Ok(Method::Driver(path)),
+		// A tool without any driver device cannot attach either, but it says so itself, and
+		// this is what every Pulsar before this one did.
+		Probe::Missing => cli().map(Method::Cli),
+		Probe::OtherVersion => cli().map(Method::Cli).map_err(|_| {
+			io::Error::new(
+				io::ErrorKind::Unsupported,
+				format!(
+					"usbip: the installed usbip-win2 driver is another version than \
+					 {KNOWN_VERSION}, and its usbip.exe was not found"
+				),
+			)
+		}),
+		Probe::Failed(e) => cli()
+			.map(Method::Cli)
+			.map_err(|_| io::Error::other(format!("usbip: the usbip-win2 driver did not answer: {e}"))),
+	}
 }
 
 /// Whether this machine can plug a virtual pad in right now (see [`method`]).
@@ -250,24 +339,19 @@ impl Attachment {
 		&self.method
 	}
 
-	/// `usbip detach -p <port>` (or the sysfs `detach` write). Returns whether it
+	/// Unplug the device: ask the driver, `usbip detach -p <port>`, or the sysfs `detach`
+	/// write. Returns whether it
 	/// succeeded. Safe to call more than once (later calls do nothing).
 	pub fn detach(&mut self) -> bool {
 		let Some(p) = self.vhci_port.take() else {
 			return false;
 		};
-		let exe = match &self.method {
-			Method::Cli(exe) => exe,
-			Method::Sysfs => return sysfs_detach(p),
-		};
-		detach_port(exe, p)
+		unplug(&self.method, p)
 	}
 
-	/// See [`stop_attach_attempts`].
+	/// See [`stop_attempts`].
 	pub fn stop_reattach(&self) {
-		if let Method::Cli(exe) = &self.method {
-			stop_attach_attempts(exe, self.tcp_port);
-		}
+		stop_attempts(&self.method, self.tcp_port);
 	}
 
 	fn do_detach(&mut self) {
@@ -281,6 +365,59 @@ impl Attachment {
 impl Drop for Attachment {
 	fn drop(&mut self) {
 		self.do_detach();
+	}
+}
+
+/// `(vhci port, server tcp port)` of every device this machine has imported from 127.0.0.1.
+/// Empty on Linux, where the kernel does not keep the server's address.
+pub fn local_imports(method: &Method) -> io::Result<Vec<(u32, u16)>> {
+	match method {
+		Method::Cli(exe) => Ok(parse_port_targets(&port_listing(exe)?)),
+		Method::Sysfs => Ok(Vec::new()),
+		#[cfg(windows)]
+		Method::Driver(path) => {
+			super::vhci_win::imported(path).map(|l| super::vhci_win::local_targets(&l))
+		}
+		#[cfg(not(windows))]
+		Method::Driver(_) => Err(io::ErrorKind::Unsupported.into()),
+	}
+}
+
+/// Unplug the device on a vhci port; whether it worked.
+pub fn unplug(method: &Method, port: u32) -> bool {
+	match method {
+		Method::Cli(exe) => detach_port(exe, port),
+		Method::Sysfs => sysfs_detach(port),
+		#[cfg(windows)]
+		Method::Driver(path) => match super::vhci_win::detach(path, port) {
+			Ok(()) => {
+				trace!("usbip driver: unplugged port {port}");
+				true
+			}
+			Err(e) => {
+				trace!("usbip driver: unplug {port}: {e}");
+				tracing::warn!(port, "ds5: {e}");
+				false
+			}
+		},
+		#[cfg(not(windows))]
+		Method::Driver(_) => false,
+	}
+}
+
+/// Cancel usbip-win2's re-attach attempts to our server on `tcp_port` (why: see
+/// [`stop_attach_attempts`]). Nothing to do on Linux.
+pub fn stop_attempts(method: &Method, tcp_port: u16) {
+	match method {
+		Method::Cli(exe) => stop_attach_attempts(exe, tcp_port),
+		Method::Sysfs => {}
+		#[cfg(windows)]
+		Method::Driver(path) => match super::vhci_win::stop_attempts(path, tcp_port) {
+			Ok(n) => trace!("usbip driver: cancelled {n} re-attach attempts to port {tcp_port}"),
+			Err(e) => tracing::warn!(tcp_port, "ds5: {e}"),
+		},
+		#[cfg(not(windows))]
+		Method::Driver(_) => {}
 	}
 }
 
@@ -312,14 +449,55 @@ pub fn attach_with(method: &Method, tcp_port: u16) -> io::Result<Attachment> {
 		}),
 		#[cfg(not(target_os = "linux"))]
 		Method::Sysfs => super::vhci::check().map(|()| unreachable!()),
+		#[cfg(windows)]
+		Method::Driver(path) => match super::vhci_win::attach(path, tcp_port) {
+			Ok(port) => Ok(Attachment {
+				method: method.clone(),
+				tcp_port,
+				vhci_port: Some(port?),
+			}),
+			// The list layout matched but the plug-in one did not: a version between two
+			// releases. Its own tool knows it.
+			Err(_) => match locate(None) {
+				Ok(exe) => attach(&exe, tcp_port),
+				Err(_) => Err(io::Error::new(
+					io::ErrorKind::Unsupported,
+					"usbip: this version of the usbip-win2 driver is not supported",
+				)),
+			},
+		},
+		#[cfg(not(windows))]
+		Method::Driver(_) => Err(io::ErrorKind::Unsupported.into()),
 	}
+}
+
+/// After a failed or stopped `usbip attach`: usbip-win2 may have plugged the device in all the
+/// same, and it keeps retrying a failed attach for hours.
+fn undo_failed_attach(exe: &Path, tcp_port: u16) {
+	if !cfg!(windows) {
+		return;
+	}
+	if let Ok(out) = port_listing(exe) {
+		for (port, tcp) in parse_port_targets(&out) {
+			if tcp == tcp_port {
+				detach_port(exe, port);
+			}
+		}
+	}
+	stop_attach_attempts(exe, tcp_port);
 }
 
 /// Run `usbip attach` against our server on 127.0.0.1:`tcp_port`.
 pub fn attach(exe: &Path, tcp_port: u16) -> io::Result<Attachment> {
 	let mut args = global_args(tcp_port);
 	args.extend(["attach", "-r", "127.0.0.1", "-b", BUS_ID].map(String::from));
-	let o = run(exe, &args)?;
+	let o = match run(exe, &args) {
+		Ok(o) => o,
+		Err(e) => {
+			undo_failed_attach(exe, tcp_port);
+			return Err(e);
+		}
+	};
 	trace!(
 		"usbip {} -> {}: {}",
 		args.join(" "),
@@ -328,6 +506,7 @@ pub fn attach(exe: &Path, tcp_port: u16) -> io::Result<Attachment> {
 	);
 	let out = text(&o);
 	if !o.status.success() {
+		undo_failed_attach(exe, tcp_port);
 		return Err(io::Error::other(format!(
 			"usbip attach failed ({}): {}",
 			o.status,
@@ -406,6 +585,60 @@ mod tests {
 "
 		)
 		.is_empty());
+	}
+
+	#[test]
+	fn windows_uses_the_driver_only_when_it_is_the_known_version() {
+		use super::super::vhci_win::Probe;
+		let exe = || Ok(PathBuf::from("usbip.exe"));
+		let none = || Err(missing("usbip.exe not found"));
+		let cli = Method::Cli(PathBuf::from("usbip.exe"));
+		let ready = || Probe::Ready("path".into());
+		assert_eq!(
+			windows_method(ready(), exe).unwrap(),
+			Method::Driver("path".into())
+		);
+		assert_eq!(
+			windows_method(ready(), none).unwrap(),
+			Method::Driver("path".into())
+		);
+		// Another version: the tool that came with it, and a clear error without one.
+		assert_eq!(windows_method(Probe::OtherVersion, exe).unwrap(), cli);
+		let e = windows_method(Probe::OtherVersion, none).unwrap_err();
+		assert!(e.to_string().contains("another version"), "{e}");
+		// No driver, or one that does not answer: what is missing.
+		assert_eq!(windows_method(Probe::Missing, exe).unwrap(), cli);
+		assert_eq!(
+			windows_method(Probe::Missing, none).unwrap_err().kind(),
+			io::ErrorKind::NotFound
+		);
+		let e = windows_method(Probe::Failed("access denied".into()), none).unwrap_err();
+		assert!(e.to_string().contains("access denied"), "{e}");
+	}
+
+	#[test]
+	fn a_command_that_hangs_is_stopped() {
+		let sleeper = |secs: u32| {
+			if cfg!(windows) {
+				let mut c = Command::new("ping");
+				c.args(["-n", &(secs + 1).to_string(), "127.0.0.1"]);
+				c
+			} else {
+				let mut c = Command::new("sleep");
+				c.arg(secs.to_string());
+				c
+			}
+		};
+		let t = Instant::now();
+		let e = output_within(sleeper(30), Duration::from_millis(300)).unwrap_err();
+		assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+		assert!(t.elapsed() < Duration::from_secs(10));
+
+		let mut c = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+		c.args([if cfg!(windows) { "/C" } else { "-c" }, "echo port 3"]);
+		let o = output_within(c, Duration::from_secs(20)).unwrap();
+		assert!(o.status.success());
+		assert_eq!(parse_attach_port(&text(&o)), Some(3));
 	}
 
 	#[test]
