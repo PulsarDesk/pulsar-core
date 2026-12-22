@@ -229,8 +229,8 @@ for a while. The blocks before the first difference are copied when that is foun
 minutes for 100 GB; `Progress` pauses meanwhile.
 
 **Replacing.** The new version is complete, checked and flushed (`sync_data`) under its partial
-name, then renamed over the old one, if what is there is still a file as it was before the flush (something
-new, or a link, is `InTheWay`). So whatever interrupts it, a power cut included, there is the
+name, then renamed over the old one, unless a link or a folder took its place
+during the flush (`InTheWay`). So whatever interrupts it, a power cut included, there is the
 old file or the new one. Unix permissions stay, the executable bit is added if the source has it.
 
 | Case | What happens |

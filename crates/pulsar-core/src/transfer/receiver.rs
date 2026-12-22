@@ -1304,7 +1304,6 @@ impl Saver {
 				return Err(Fail::Leave(Reason::Refused, None));
 			}
 			let path = self.at(&here);
-			let replaces = old.is_some();
 			if let Some(m) = old {
 				if m.permissions().readonly() {
 					return Err(Fail::Leave(Reason::DiskError, Some(Obstacle::ReadOnly)));
@@ -1319,14 +1318,15 @@ impl Saver {
 			if let Some(f) = &self.config.before_replace {
 				f(&path).map_err(|e| at_one_place(&e))?;
 			}
-			// Flushing takes a while. What came to this place since is not ours to replace, nor is
-			// what another transfer of this process gives this name now.
+			// Flushing takes a while. A link or a folder that came to this place since is not ours to
+			// replace. A file is, as one that came a moment earlier: another transfer may update the
+			// same folder.
 			if self.dir(parents, report)? != parent {
 				return Err(IN_THE_WAY);
 			}
 			let one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
 			let as_seen = match std::fs::symlink_metadata(&path) {
-				Ok(m) => replaces && m.is_file(),
+				Ok(m) => m.is_file(),
 				Err(e) => e.kind() == ErrorKind::NotFound,
 			};
 			if !as_seen {

@@ -1088,18 +1088,15 @@ fn what_appears_in_the_last_moment_stays() {
 			if link {
 				std::os::unix::fs::symlink(&out, p)
 			} else {
-				std::fs::write(p, b"mine")
+				std::fs::create_dir(p)
 			}
 		}));
 		let x = r.update();
 		let way = Some(Obstacle::InTheWay);
 		assert_eq!(problems(&x.r), [("Game/a", Reason::DiskError, way)]);
 		let m = std::fs::symlink_metadata(r.dst("Game/a")).unwrap();
-		assert_eq!(m.is_symlink(), link);
-		assert_eq!(
-			get(&r.dst("Game/a")),
-			if link { &b"outside"[..] } else { b"mine" }
-		);
+		assert_eq!((m.is_symlink(), m.is_dir()), (link, !link));
+		assert_eq!(get(&r.dir.join("outside")), b"outside");
 	}
 }
 
