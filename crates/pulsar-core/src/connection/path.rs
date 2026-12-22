@@ -272,6 +272,8 @@ pub(super) struct LinkStamps {
 	base: Instant,
 	direct: AtomicU64,
 	relay: AtomicU64,
+	/// Bytes of video and audio this session sent or received.
+	pub(super) media: AtomicU64,
 }
 
 impl LinkStamps {
@@ -280,6 +282,7 @@ impl LinkStamps {
 			base: Instant::now(),
 			direct: AtomicU64::new(0),
 			relay: AtomicU64::new(0),
+			media: AtomicU64::new(0),
 		})
 	}
 
@@ -298,6 +301,14 @@ impl LinkStamps {
 
 	pub(super) fn mark_relay(&self, at: Instant) {
 		self.relay.fetch_max(self.enc(at), Ordering::Relaxed);
+	}
+
+	/// Count a session payload that crossed, if it belongs to a stream.
+	pub(super) fn note(&self, payload: &[u8]) {
+		if crate::service::media::parse(payload).is_some() {
+			self.media
+				.fetch_add(payload.len() as u64, Ordering::Relaxed);
+		}
 	}
 
 	pub(super) fn direct(&self) -> Option<Instant> {

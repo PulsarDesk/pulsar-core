@@ -225,6 +225,26 @@ impl SessionSender {
 	pub async fn send(&self, payload: &[u8]) -> Result<(), ConnError> {
 		send_payload(&self.node, self.id, payload).await
 	}
+
+	/// The state of the session's link, for `crate::transfer`. `None`: the session is over.
+	pub(crate) async fn link(&self) -> Option<Link> {
+		let g = self.node.inner.lock().await;
+		let s = g.sessions.get(&self.id)?;
+		Some(Link {
+			heard: s.stamps.direct().max(s.stamps.relay()),
+			media: s.stamps.media.load(std::sync::atomic::Ordering::Relaxed),
+			relayed: s.transport == Transport::Relay,
+		})
+	}
+}
+
+/// See [`SessionSender::link`].
+pub(crate) struct Link {
+	/// When the last authenticated packet of the peer came in.
+	pub heard: Option<std::time::Instant>,
+	/// Bytes of video and audio that crossed so far, both directions.
+	pub media: u64,
+	pub relayed: bool,
 }
 
 /// Shared seal+route body for [`Session::send`] / [`SessionSender::send`].
@@ -243,6 +263,7 @@ pub(super) async fn send_payload(node: &Arc<Node>, id: SessionId, payload: &[u8]
 		let s = g.sessions.get_mut(&id).ok_or(ConnError::P2pFailed)?;
 		let seq = s.send_seq;
 		s.send_seq += 1;
+		s.stamps.note(payload);
 		let crypto = s.crypto.clone();
 		let transport = s.transport;
 		let peer_addr = s.peer_addr;

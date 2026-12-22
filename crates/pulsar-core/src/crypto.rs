@@ -339,8 +339,10 @@ struct ReplayWindow {
 
 /// Anti-replay window depth, in sequence numbers. Widened 64 → 1024 for the upcoming
 /// jitter buffer: with deeper reordering/jitter a 64-deep window would reject
-/// legitimately-late datagrams as "older than the window".
-const WINDOW: u64 = 1024;
+/// legitimately-late datagrams as "older than the window". 1024 → 8192 with file transfers
+/// (`crate::transfer`): the media shares the sequence numbers of a copy that may send 40 000
+/// packets a second, and a video packet 30 ms late must still be taken.
+const WINDOW: u64 = 8192;
 /// Number of u64 words backing the [`WINDOW`]-bit replay bitmap.
 const WORDS: usize = (WINDOW / 64) as usize;
 
@@ -742,16 +744,18 @@ mod tests {
 	#[test]
 	fn anti_replay_drops_seq_older_than_window() {
 		let (a, b) = pair();
-		// Accept a high seq to advance the window far forward (past the 1024 window).
-		let hi = a.seal(2000, b"far ahead");
-		assert_eq!(b.open(2000, &hi).unwrap(), b"far ahead");
+		// Accept a high seq to advance the window far forward (past the whole window).
+		let hi_seq = 2 * WINDOW;
+		let hi = a.seal(hi_seq, b"far ahead");
+		assert_eq!(b.open(hi_seq, &hi).unwrap(), b"far ahead");
 		// A seq more than WINDOW behind the high-water mark is outside the window and
 		// must be dropped (can't prove it isn't a replay).
 		let old = a.seal(10, b"ancient");
 		assert!(matches!(b.open(10, &old), Err(CryptoError::Replay)));
-		// But a seq just inside the window (2000 - 1023 = 977) is still accepted.
-		let edge = a.seal(977, b"window edge");
-		assert_eq!(b.open(977, &edge).unwrap(), b"window edge");
+		// But a seq just inside the window is still accepted.
+		let edge_seq = hi_seq - (WINDOW - 1);
+		let edge = a.seal(edge_seq, b"window edge");
+		assert_eq!(b.open(edge_seq, &edge).unwrap(), b"window edge");
 	}
 
 	#[test]

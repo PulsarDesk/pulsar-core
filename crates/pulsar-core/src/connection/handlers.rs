@@ -1030,6 +1030,7 @@ impl Node {
 				Some(_) => {}
 			}
 			if let Some(tx) = tx {
+				stamps.note(&buf);
 				let _ = tx.send(buf);
 			}
 		}
