@@ -114,6 +114,12 @@
 //!   draining (the RTT falling through the window) is congestion: cut to `GOODPUT_BETA` ×
 //!   delivered, the ceiling follows. After `STALL_MAX_WINDOWS` a backlog that still drains gets a
 //!   ×0.7 to clear it (ceiling kept); one that doesn't is congestion.
+//! * **The RTT alone does not end a stall.** A bottleneck with a short queue spikes the RTT once
+//!   and then drains between the bursts while most packets are still lost (15 → 6 Mbit: back to
+//!   15 Mbit at 71 % loss, a frozen picture). While a window has severe loss and delivers well
+//!   under the pre-stall rate, that rate does not come back. A buffer that overflowed during the
+//!   stall shows its loss once, so one such window is held; `STALL_LOSSY_WINDOWS` windows of
+//!   severe loss are a capacity drop, cut as severe loss.
 //! * **Mobile link** (`Config::mobile`, the app's route detection): start at most at
 //!   `MOBILE_START_KBPS`, climb ×1.25 (startup / far under the ceiling), probe steps ≤ 40 %.
 //! * **Automatic adjustment off** (`set_adaptive(false)`): no rate / point decisions at all —
@@ -275,6 +281,9 @@ pub const STALL_MAX_WINDOWS: u32 = 5;
 /// target (goodput at our rate, not a collapse) is a bottleneck at our rate: congestion.
 pub const STALL_DELIVER_SHARE: f32 = 0.6;
 pub const STALL_DELIVER_WINDOWS: u32 = 2;
+/// Windows of severe loss, counted from the stall's first one, after which an RTT that is back
+/// means a capacity drop (a short queue draining between bursts), not a link that is back.
+pub const STALL_LOSSY_WINDOWS: u32 = 2;
 /// Fast reflex: no video frame for this long (ms; or 8 typical gaps) reads as a stall — the
 /// burst that follows must not be cut on as a filling queue.
 pub const STALL_GAP_MS: f64 = 300.0;
@@ -495,6 +504,8 @@ struct Stall {
 	windows: u32,
 	/// Of those, windows whose every RTT sample stood far over the base (a standing queue).
 	standing: u32,
+	/// Of those, windows with severe loss (`STALL_LOSSY_WINDOWS`).
+	lossy: u32,
 }
 
 /// The controller state, carried across windows.
@@ -647,6 +658,8 @@ pub struct Controller {
 	own_queue: bool,
 	/// Windows after a stall in which its drain (the buffered burst, the late Pongs) is not cut on.
 	stall_grace: u32,
+	/// This window ended a "stall" that was a capacity drop: cut on its loss.
+	stall_was_drop: bool,
 	/// A stall suspected between ticks: the fast reflex holds off until this time (ms, the
 	/// `on_frame` clock).
 	stall_suspect_until_ms: f64,
@@ -942,6 +955,7 @@ impl Controller {
 			stall: None,
 			own_queue: false,
 			stall_grace: 0,
+			stall_was_drop: false,
 			stall_suspect_until_ms: f64::NEG_INFINITY,
 			prev_total: 0,
 			last_arrival_ms: f64::NEG_INFINITY,
@@ -1506,6 +1520,11 @@ impl Controller {
 		if self.stall_step(s, total, raw, prev_total, fast_from, &mut out) {
 			return self.finish(out);
 		}
+		if let Some(send) = self.send_est.filter(|_| std::mem::take(&mut self.stall_was_drop)) {
+			// The RTT spike was this bottleneck's queue: judged as queued, and the next one is ours.
+			self.own_queue = true;
+			return self.severe_loss_measured(raw, send, true, out);
+		}
 		// The window after a stall: its drain (the buffered burst, the late Pongs, the delay ramp
 		// of frames that sat in the buffer) is not a queue this rate builds.
 		if self.stall_grace > 0 {
@@ -1963,7 +1982,8 @@ impl Controller {
 	/// stands as the one bounded cut, its ceiling punishment is undone), and the rate before it
 	/// comes back once the RTT floor is back. A queue that keeps standing while the link
 	/// delivers (goodput near our rate), overflows, or outlasts `STALL_MAX_WINDOWS` is a real
-	/// capacity drop: cut to `GOODPUT_BETA` × delivered and the ceiling follows.
+	/// capacity drop: cut to `GOODPUT_BETA` × delivered and the ceiling follows. So is one whose
+	/// RTT is back while severe loss goes on (`stall_was_drop`, returns `false`: the caller cuts).
 	fn stall_step(
 		&mut self,
 		s: &Sample,
@@ -1983,7 +2003,28 @@ impl Controller {
 		let standing = samples > 0 && self.rtt_far(self.rtt_floor);
 		let spike = samples > 0 && self.rtt_far(mean);
 		let blackout = samples == 0 && prev_total >= 50 && (total as u64) * 4 < prev_total as u64;
+		let severe = total > 100 && raw - self.noise_loss > LOSS_SEVERE;
 		if let Some(mut st) = self.stall {
+			// The RTT is back, but is the link? Not while it loses a lot and delivers well under the
+			// rate we would go back to (a drained backlog delivers more). Unmeasured: can't tell.
+			let short = self.goodput.is_some_and(|g| g * (1.0 + self.fec_overhead) < st.resume as f32 * GOODPUT_BETA);
+			if !(standing || blackout) && severe && short && self.can_cut() {
+				// The RTT fell from far to its base inside this window: its loss is the stall's.
+				let first = s.rtt_ms.iter().copied().find(|&x| x > 0.0).unwrap_or(0.0);
+				let tail = self.rtt_far(first) && self.rtt_last - self.rtt_base < RTT_OK_MS;
+				st.windows += 1;
+				st.lossy += u32::from(!tail);
+				if st.lossy >= STALL_LOSSY_WINDOWS || st.windows >= STALL_MAX_WINDOWS {
+					self.stall = None;
+					self.stall_was_drop = true;
+					return false;
+				}
+				self.stall = Some(st);
+				self.clean = 0;
+				self.at_ceiling = 0;
+				out.reason = "link stall: rtt back but severe loss — hold";
+				return true;
+			}
 			if !(standing || blackout) {
 				// The link is back: continue where it was, and let the drain pass (`stall_grace`).
 				self.stall = None;
@@ -2004,6 +2045,7 @@ impl Controller {
 			if standing {
 				st.standing += 1;
 			}
+			st.lossy += u32::from(severe);
 			let delivered = self.goodput.map(|g| g * (1.0 + self.fec_overhead));
 			// Unmeasured: a queue standing for two windows is congestion, as it always was.
 			let delivering = delivered.is_none_or(|d| d >= self.target as f32 * STALL_DELIVER_SHARE);
@@ -2078,7 +2120,7 @@ impl Controller {
 		self.clean = 0;
 		self.at_ceiling = 0;
 		self.over = 0;
-		self.stall = Some(Stall { resume: pre, windows: 1, standing: u32::from(standing) });
+		self.stall = Some(Stall { resume: pre, windows: 1, standing: u32::from(standing), lossy: u32::from(severe) });
 		out.reason = if blackout {
 			"link stall (nothing arrives) — hold, ceiling kept"
 		} else {
@@ -3826,6 +3868,49 @@ mod tests {
 		c.tick(&stall_win());
 		let d = c.tick(&mwin(3_000, 0, 45.0));
 		assert_eq!(c.target_kbps(), 10_000, "back to the pre-stall rate: {d:?}");
+	}
+
+	/// A window whose RTT is back at the base: `recv` / `lost` packets of 1100 bytes.
+	fn rtt_back(recv: u32, lost: u32, first_rtt: f32) -> Sample {
+		Sample { recv, lost, rtt_ms: vec![first_rtt, 60.0, 45.0], recv_bytes: recv as u64 * 1100, window_ms: 2000, ..Default::default() }
+	}
+
+	/// The buffer overflowed while the link was stalled: that loss shows once, after the RTT is
+	/// back (or in the window the stall ends in). It must not cost the rate or the ceiling.
+	#[test]
+	fn overflow_loss_at_the_end_of_a_stall_keeps_the_rate() {
+		let lossy_start = Sample { recv: 1_400, lost: 700, rtt_ms: vec![45.0, 900.0, 1400.0], recv_bytes: 1_400 * 1100, window_ms: 2000, ..Default::default() };
+		for (start, end) in [(stall_win(), rtt_back(900, 1_300, 60.0)), (lossy_start, rtt_back(900, 1_300, 800.0))] {
+			let mut c = running_at_10mbit();
+			let ceiling = c.ceiling();
+			c.tick(&start);
+			assert!(c.stalled());
+			let d = c.tick(&end);
+			assert_eq!((c.target_kbps(), c.ceiling()), (10_000, ceiling), "{d:?}");
+			let d = c.tick(&mwin(pkts(&c), 0, 45.0));
+			assert!(!c.stalled(), "{d:?}");
+			assert!(d.reason.contains("stall over"), "{d:?}");
+			assert_eq!((c.target_kbps(), c.ceiling()), (10_000, ceiling), "{d:?}");
+		}
+	}
+
+	/// The RTT spike came without loss, the loss after it stays: a capacity drop, cut in the
+	/// second such window, and not raised back.
+	#[test]
+	fn loss_that_outlives_the_rtt_spike_is_a_capacity_drop() {
+		let mut c = running_at_10mbit();
+		let ceiling = c.ceiling();
+		c.tick(&stall_win());
+		let d = c.tick(&rtt_back(900, 1_300, 60.0));
+		assert_eq!(c.target_kbps(), 10_000, "one window may be the stall's own loss: {d:?}");
+		let d = c.tick(&rtt_back(900, 1_300, 60.0));
+		assert!(!c.stalled(), "{d:?}");
+		assert!(c.target_kbps() <= 5_000, "{d:?}");
+		assert!(c.ceiling() < ceiling, "{d:?}");
+		for _ in 0..2 {
+			let d = c.tick(&mwin(pkts(&c), 0, 45.0));
+			assert!(c.target_kbps() < 7_000, "{} {d:?}", c.target_kbps());
+		}
 	}
 
 	/// A rate that was never proven (a startup / probe overshoot) is not excused as a stall: the

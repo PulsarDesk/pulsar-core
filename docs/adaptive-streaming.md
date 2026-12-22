@@ -321,6 +321,9 @@ hole the host's RFI could not reach became a keyframe (5–10× a frame) on the 
   pre-stall rate when the RTT floor is back; the drain window is not cut on. Congestion is still
   followed: a standing, not-draining queue that delivers ~our rate or overflows (2 standing
   windows) → 0.85 × delivered, ceiling follows; still draining after 10 s → ×0.7, ceiling kept.
+  The RTT alone doesn't end a stall (2026-12-22): RTT back but severe loss and < 0.85 × the
+  pre-stall rate delivered → hold; a second window of severe loss (`STALL_LOSSY_WINDOWS`) → a
+  capacity drop with a short queue, cut as severe loss instead of going back to the old rate.
 - **Mobile start** (`Config::mobile`, desktop route detection `mobile_link.rs`): start ≤ 6 Mbit,
   ×1.25 climbs, probe steps ≤ 40 %. Log: `adaptive controller seeded … path=wan/mobile link=…`.
 - **Intra refresh on bad links**: `media::FEAT_IR` (hosts whose encoder really refreshes — NVENC

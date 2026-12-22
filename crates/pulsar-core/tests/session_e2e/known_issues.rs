@@ -154,11 +154,10 @@ async fn a_file_must_survive_loss() {
 }
 
 /// The bottleneck shrinks: the RTT spikes for a window, then the short queue drains between
-/// the bursts while most packets are still lost. The controller calls that "link stall over"
-/// and goes back to the old rate. `s3_network::bitrate_follows_a_bottleneck_down_and_up` meets
+/// the bursts while most packets are still lost. The controller used to call that "link stall
+/// over" and go back to the old rate. `s3_network::bitrate_follows_a_bottleneck_down_and_up` met
 /// it in some runs, with a picture frozen for about 10 s.
 #[test]
-#[ignore = "known issue: a stall ends on the RTT alone, whatever is lost and delivered"]
 fn a_capacity_drop_must_not_be_taken_for_a_stall() {
 	let mut cfg = Config::new(VCodec::H264, 15_000);
 	(cfg.start_kbps, cfg.startup_windows) = (15_000, 0);
