@@ -711,6 +711,11 @@ impl Pump {
 			job.dropped = true;
 			job.save(&self.config.state_dir);
 		}
+		if job.paused && job.why == Some(Reason::SourceLost) && !job.dropped {
+			// Perhaps the app can reach it by now.
+			set_paused(&self.config.state_dir, &self.key, &job.id, None);
+			(job.paused, job.why) = (false, None);
+		}
 		if job.dropped || !job.paused {
 			self.enqueue(Start { job, sources: None });
 		}

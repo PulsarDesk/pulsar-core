@@ -954,7 +954,8 @@ impl Stored {
 		};
 		Self {
 			outgoing,
-			paused: j.paused,
+			// (A source that was not there is asked for again each time.)
+			paused: j.paused && j.why != Some(Reason::SourceLost),
 			reason: Some(j.why.filter(|_| j.paused).unwrap_or(if j.paused {
 				Reason::Paused
 			} else {

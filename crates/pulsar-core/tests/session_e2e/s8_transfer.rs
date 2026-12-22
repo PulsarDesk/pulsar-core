@@ -267,6 +267,34 @@ async fn sources_only_the_app_can_make_after_a_restart() {
 	assert_eq!(home, ["a.bin"]);
 }
 
+/// The app could not make a source again when the session started. The next one asks it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_is_back_later_goes_on() {
+	let mut r = rig("later", 919).await;
+	let film = Arc::new(std::fs::read(r.c.file("film", 12_000_000)).unwrap());
+	r.pair.impair(Link::delay_ms(5).rate(60_000, 100));
+	let picked = Source::tree("Films", Arc::new(Doc(film.clone())));
+	let id = r.up().send(vec![picked.key("doc")], "");
+	until("it runs", LONG, || r.h.bytes(&id) > 3_000_000).await;
+	r.client.bye();
+	until("left", SOON, || r.client.log.ended().is_some()).await;
+	let mut again = restarted(&r.c);
+	let there = Arc::new(AtomicBool::new(false));
+	let (t, f) = (there.clone(), film.clone());
+	again.config.restore = Arc::new(move |_| {
+		let source = Source::tree("Films", Arc::new(Doc(f.clone())));
+		t.load(SeqCst).then_some(source)
+	});
+	r.client = connect(&r.pair, &again).await;
+	let why = State::Paused(Reason::SourceLost);
+	until("told", SOON, || again.is(&id, why)).await;
+	r.client.bye();
+	until("left", SOON, || r.client.log.ended().is_some()).await;
+	there.store(true, SeqCst);
+	r.client = connect(&r.pair, &again).await;
+	until("done", LONG, || again.is(&id, State::Done)).await;
+}
+
 /// A callback of the app panics: the copy stands still with a word instead of hanging.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_callback_that_panics() {

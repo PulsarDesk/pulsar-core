@@ -208,7 +208,8 @@ The space check counts only what is still missing.
 **Which sources last.** A path is stored. A `Tree` (documents picked on Android) or a `filter` is known as
 long as the app runs, so it goes on after a dropped connection. For a restart it needs a `key`, and
 `Config::restore` makes it again from that. Without a key it ends as `Failed(SourceLost)` at the next
-start; with a key the app does not know (yet), it is paused with `SourceLost`. Links into `/proc` and
+start; with a key the app does not know (yet), it is paused with `SourceLost`, and the app is asked
+again with each session. Links into `/proc` and
 `/dev/fd` (a file handle) mean another file later: they are not stored without a key, and never used
 again from the stored path. A tree item without a time is sent from its beginning each time.
 
