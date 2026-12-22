@@ -267,6 +267,28 @@ async fn sources_only_the_app_can_make_after_a_restart() {
 	assert_eq!(home, ["a.bin"]);
 }
 
+/// A callback of the app panics: the copy stands still with a word instead of hanging.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_callback_that_panics() {
+	let broken = Arc::new(AtomicBool::new(true));
+	let b = broken.clone();
+	let r = rig_with("panics", 920, move |h, _| {
+		h.before_write = Some(Arc::new(move |w| {
+			assert!(w.len == 0 || !b.load(SeqCst), "(this one is meant to happen)");
+			Ok(())
+		}));
+	})
+	.await;
+	r.c.file("a.bin", 9_000_000);
+	let id = r.up().send(vec![Source::path(r.c.src().join("a.bin"))], "");
+	let why = State::Paused(Reason::Other);
+	until("both know", SOON, || r.c.is(&id, why) && r.h.is(&id, why)).await;
+	broken.store(false, SeqCst);
+	r.up().resume(&id);
+	r.done(&id, LONG).await;
+	assert_same(&r.c.src(), &r.h.saved());
+}
+
 /// Within one run a filter and picked documents go on after a dropped connection by themselves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_filter_goes_on_after_a_dropped_connection() {

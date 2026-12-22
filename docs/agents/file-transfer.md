@@ -143,6 +143,7 @@ either version of pulsar-proto). An older relay says nothing, and copies run as 
 - **The host asks for the password again** (or refuses) and its engine says nothing for 4 s:
   `Paused(Disconnected)`. It is asked every 2 s, and stored copies go on once it answers.
 - **Something needs an answer and the peer's engine is silent for 30 s:** the same.
+- **A callback of the app panics:** `Paused(Other)` on both sides.
 
 ## Integrity
 

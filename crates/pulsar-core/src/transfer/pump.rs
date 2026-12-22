@@ -1607,7 +1607,9 @@ impl Pump {
 		let run = std::thread::Builder::new()
 			.name("xfer".into())
 			.spawn(move || {
-				let _ = ended.send((pipe, f(port)));
+				// A callback of the app may panic. Without a word the transfer would hang for ever.
+				let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(port)));
+				let _ = ended.send((pipe, end.unwrap_or(End::Crashed)));
 				wake.notify_one();
 			});
 		if run.is_err() {
@@ -1644,6 +1646,24 @@ impl Pump {
 				self.close(i, why.code(), now);
 				self.settle(&id, why);
 				if cancelled && why.resumable() {
+					self.command(Cmd::Cancel(id), now);
+				}
+			}
+			End::Crashed => {
+				let why = Reason::Other;
+				tracing::error!("transfer: its thread has crashed");
+				self.close(i, why.code(), now);
+				self.settle(&id, why);
+				let last = self.last.lock().unwrap().get(&id).cloned();
+				if let Some(s) = last {
+					(self.config.on_status)(Status {
+						state: State::Paused(why),
+						question: None,
+						bytes_per_s: 0,
+						..s
+					});
+				}
+				if cancelled {
 					self.command(Cmd::Cancel(id), now);
 				}
 			}

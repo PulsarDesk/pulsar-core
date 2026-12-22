@@ -54,6 +54,8 @@ pub enum End {
 	Asked {
 		told: bool,
 	},
+	/// Its thread panicked, in a callback of the app most likely.
+	Crashed,
 }
 
 /// A transfer that waits for an answer, on either side.
