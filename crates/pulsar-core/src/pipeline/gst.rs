@@ -14,6 +14,12 @@
 use super::types::VCodec;
 use crate::service::LossRecovery;
 
+/// The raw video every CPU-convert pipeline hands to the encoder, and what [`probe_pipeline`]
+/// validates it with. NV12 is the one 8-bit format all of them take: Intel's VA driver encodes
+/// from nothing else, `nvh26Xenc` has no I420 since GStreamer 1.26, and `x264enc` / the
+/// Rockchip `mpph26Xenc` accept it too.
+pub const ENCODER_INPUT_CAPS: &str = "video/x-raw,format=NV12,colorimetry=bt709";
+
 /// A GStreamer encoder element family. Priority-ordered hardware first; X264 is the
 /// software terminal fallback (H.264 only — realtime software HEVC stays off, same
 /// policy as the ffmpeg path).
@@ -170,10 +176,7 @@ pub fn encoder_fragment_with(
 /// Full Wayland (portal/PipeWire) pipeline: capture → bounded leaky queue (drop stale
 /// frames instead of growing latency) → NV12 convert → encoder fragment → UDP RTP.
 ///
-/// NV12 (not I420) is the universal encoder input: `nvh264enc`/`vaapih264enc` accept
-/// `video/x-raw` only in {NV12, Y444, RGBA, …} — NOT I420 — so forcing I420 made the
-/// NVENC/VAAPI link fail and the host silently fell back to **software x264**. `x264enc`
-/// accepts NV12 too (verified), so NV12 works for every gst encoder on this path.
+/// The encoder input is [`ENCODER_INPUT_CAPS`], as on X11 and in the probe.
 pub fn wayland_pipeline(fd: i32, node_id: u32, fragment: &str, ip: &str, port: u16) -> String {
 	wayland_pipeline_sized(fd, node_id, fragment, ip, port, None)
 }
@@ -235,9 +238,9 @@ pub fn wayland_pipeline_conv(
 ) -> String {
 	let size = size.map(|(w, h)| (w.max(2) & !1, h.max(2) & !1));
 	let convert = match (convert, size) {
-		(WaylandConvert::Cpu, None) => "videoconvert n-threads=0 ! video/x-raw,format=NV12,colorimetry=bt709 ".to_string(),
+		(WaylandConvert::Cpu, None) => format!("videoconvert n-threads=0 ! {ENCODER_INPUT_CAPS} "),
 		(WaylandConvert::Cpu, Some((w, h))) => format!(
-			"videoconvert n-threads=0 ! video/x-raw,format=NV12,colorimetry=bt709 \
+			"videoconvert n-threads=0 ! {ENCODER_INPUT_CAPS} \
 			 ! videoscale n-threads=0 add-borders=true ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1 "
 		),
 		(WaylandConvert::Va, None) => "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709 ".to_string(),
@@ -271,8 +274,8 @@ pub fn wayland_pipeline_conv(
 /// — Rockchip's mpp plugin converts it on the RGA blitter, so the CPU `videoconvert`
 /// (the measured ~20 ms/frame bottleneck that capped streams at ~49 fps) drops out
 /// entirely. Measured on the Orange Pi 5: 600 frames 20.5 s → 11.9 s, CPU halved.
-/// Other encoders (vaapi/nv/x264) keep the I420 convert — their gst elements don't
-/// take BGRx everywhere.
+/// Other encoders (va/vaapi/nv/x264) get the CPU convert to [`ENCODER_INPUT_CAPS`] — their
+/// gst elements don't take BGRx everywhere.
 pub fn x11_pipeline(
 	display: &str,
 	fps: u32,
@@ -304,7 +307,7 @@ pub fn x11_pipeline(
 		format!(
 			"! video/x-raw,framerate={fps}/1 \
 			 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
-			 ! videoconvert n-threads=0 ! video/x-raw,format=I420,colorimetry=bt709 "
+			 ! videoconvert n-threads=0 ! {ENCODER_INPUT_CAPS} "
 		)
 	};
 	// `PULSAR_DAMAGE=1` (opt-in, DEFAULT OFF): switch ximagesrc to damage-event capture
@@ -348,7 +351,7 @@ pub fn x11_window_pipeline(
 		"ximagesrc display-name={display} xid={xid} use-damage=0 show-pointer=true \
 		 ! video/x-raw,framerate={fps}/1 \
 		 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 \
-		 ! videoconvert n-threads=0 ! videoscale n-threads=0 ! video/x-raw,format=I420,colorimetry=bt709,width={w},height={h},pixel-aspect-ratio=1/1 \
+		 ! videoconvert n-threads=0 ! videoscale n-threads=0 ! {ENCODER_INPUT_CAPS},width={w},height={h},pixel-aspect-ratio=1/1 \
 		 ! {fragment} \
 		 ! udpsink host={ip} port={port} sync=false"
 	)
@@ -402,13 +405,12 @@ pub fn kms_probe_pipeline(fragment: &str) -> String {
 /// One-frame validation pipeline for an encoder fragment (the gst analog of the
 /// ffmpeg `probe_command`): exit 0 ⇒ the elements exist AND initialize on this box.
 pub fn probe_pipeline(fragment: &str) -> String {
-	// NV12, matching wayland_pipeline: probing with I420 made nvh264enc/vaapih264enc fail
-	// to link (they don't accept I420), so they were marked unsupported and the host used
-	// software x264 even on machines with a working NVENC/VAAPI encoder.
+	// The caps every CPU-convert pipeline here ends in: an encoder that passes the probe links
+	// in the stream too. (The X11 pipelines used to force I420 while this probed NV12.)
 	format!(
 		"videotestsrc num-buffers=2 \
 		 ! video/x-raw,width=640,height=360,framerate=30/1 \
-		 ! videoconvert ! video/x-raw,format=NV12,colorimetry=bt709 \
+		 ! videoconvert ! {ENCODER_INPUT_CAPS} \
 		 ! {fragment} \
 		 ! fakesink sync=false"
 	)
