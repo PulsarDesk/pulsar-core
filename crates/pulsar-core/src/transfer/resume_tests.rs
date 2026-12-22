@@ -322,6 +322,48 @@ fn an_apps_own_files_are_sent_and_go_on() {
 	assert!(!r.dst("a.txt").exists());
 }
 
+/// Once the drive is away nothing more is made in the folder it leaves behind, empty files and
+/// folders included.
+#[test]
+fn nothing_is_made_without_asking() {
+	use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+	let mut r = Rig::new("re-made");
+	for i in 0..300 {
+		std::fs::create_dir_all(r.src(&format!("Game/d{i}/e"))).unwrap();
+		put(&r.src(&format!("Game/d{i}/f")), b"");
+	}
+	let left = Arc::new(AtomicI64::new(400));
+	let seen = Arc::new(std::sync::Mutex::new(None));
+	let (l, s, target) = (left.clone(), seen.clone(), r.dir.join("target"));
+	r.config.before_write = Some(Arc::new(move |_| match l.fetch_sub(1, SeqCst) {
+		1.. => Ok(()),
+		_ => {
+			s.lock().unwrap().get_or_insert_with(|| tree(&target));
+			Err(Reason::NoDrive)
+		}
+	}));
+	assert_eq!(r.run(Existing::NewCopy).tx, End::Stopped(Reason::NoDrive));
+	let then = seen.lock().unwrap().take().unwrap();
+	assert!(then.len() > 100);
+	assert_eq!(then, tree(&r.dir.join("target")));
+
+	// It goes while the app is asked for the place and the end is read back.
+	let changed = || {
+		std::fs::metadata(r.dir.join("target"))
+			.unwrap()
+			.modified()
+			.unwrap()
+	};
+	let before = changed();
+	std::thread::sleep(std::time::Duration::from_millis(30));
+	left.store(1, SeqCst);
+	assert_eq!(r.run(Existing::NewCopy).tx, End::Stopped(Reason::NoDrive));
+	assert_eq!(changed(), before, "not even to try out names");
+	left.store(i64::MAX, SeqCst);
+	assert_eq!(r.run(Existing::NewCopy).rx, End::Done);
+	assert!(tree(&r.src("Game")) == tree(&r.dst("Game")));
+}
+
 /// An app's files with a name of any length, and reads that are interrupted for ever.
 #[test]
 fn an_app_that_misbehaves_hangs_nothing() {

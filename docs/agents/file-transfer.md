@@ -181,7 +181,7 @@ folder. The sender walks the tree again, and the receiver skips what it has.
 the same without a connection.
 
 **The target is asked for each time.** `accept` is called whenever a transfer begins or goes on, with
-the `Target` it answered last (`Offer::target`, and `going_on`). The `note` in it is the app's: the drive the
+the `Target` it answered when the copy began (`Offer::target`, and `going_on`). The `note` in it is the app's: the drive the
 folder is on, say. An error with a reason that can change (`NoDrive`, `NoFolder`, `ReadOnly`,
 `NoSpace`) pauses the copy and reaches the other side. Another folder than before starts it anew there;
 what is complete at the old place stays. A folder that is gone is never made again while going on
@@ -361,8 +361,8 @@ At most 16 transfers per peer run on the receiving side, `Config::parallel` (3) 
 There is no size limit; what does not fit the disk (32 MiB are left free) pauses with `NoSpace`,
 as early as the sender's count shows it, and goes on when there is room.
 
-`Config::before_write` is asked before each folder that is made, each piece of up to 4 MiB and each
-rename, with the path, the `Target` and the transfer. An error stops the copy with that reason, on
+`Config::before_write` is asked before each file and folder that is made (once more after the end of
+an unfinished copy was read back), each piece of up to 4 MiB and each rename, with the path, the `Target` and the transfer. An error stops the copy with that reason, on
 both sides. After a write that failed it is asked once more, as the app may know better why.
 
 ## Measured (2026-12-22, userspace network in WSL, ARM64 laptop shared with other builds)

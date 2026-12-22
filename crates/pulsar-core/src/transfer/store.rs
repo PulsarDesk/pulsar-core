@@ -468,8 +468,9 @@ struct Scan {
 	blocks: Vec<(u64, String)>,
 	synced: usize,
 	totals: Option<(u64, u64)>,
-	/// Since the app opened it last.
+	/// Since the app opened it last: the last reason, and whether the target failed at any time.
 	stop: Option<Reason>,
+	failed: bool,
 	time: u64,
 }
 
@@ -488,7 +489,7 @@ impl Scan {
 	fn line(&mut self, line: Line) {
 		match line {
 			Line::Head(h) => self.head = Some(h),
-			Line::Run(r) => (self.run, self.stop) = (r, None),
+			Line::Run(r) => (self.run, self.stop, self.failed) = (r, None, false),
 			Line::Time(t) => self.time = t,
 			Line::Dir(sent, here) => {
 				self.ended = false;
@@ -532,7 +533,10 @@ impl Scan {
 				}
 			}
 			Line::Totals(files, bytes) => self.totals = Some((files, bytes)),
-			Line::Stop(why) => self.stop = Some(why),
+			Line::Stop(why) => {
+				self.stop = Some(why);
+				self.failed |= why.target_failed();
+			}
 			Line::End => self.ended = true,
 		}
 	}
@@ -625,7 +629,7 @@ impl Record {
 		if head.peer != peer || head.id != id {
 			return None;
 		}
-		let since = if s.run != *RUN || s.stop.is_none_or(Reason::target_failed) {
+		let since = if s.run != *RUN || s.stop.is_none() || s.failed {
 			0
 		} else {
 			s.time.saturating_sub(FLUSHED_AFTER)
@@ -1399,6 +1403,51 @@ mod tests {
 		let mut r = Record::load(&d, "aa", &h.id).unwrap();
 		assert!(!r.read_back(&e, &p) && !r.read_back(&entry("b", 5), &gone));
 		assert_eq!(r.saved[&path_hash("c")].sig, 0);
+	}
+
+	/// The drive goes, then there is another reason to stand still. The first one counts.
+	#[test]
+	fn a_later_reason_does_not_hide_that_the_target_failed() {
+		let d = test_dir("store-two-reasons");
+		let mut r = Record::create(&d, head(&d, "aa")).unwrap();
+		let (e, _) = small(&mut r, "a");
+		let (id, log) = (r.head.id.clone(), r.path.clone());
+		r.stopped(Reason::NoDrive);
+		drop(r);
+		let text = std::fs::read_to_string(&log).unwrap();
+		let time = now();
+		std::fs::write(&log, format!("{text}{{\"t\":{}}}\n", time + 9999)).unwrap();
+		note_stop(&d, "aa", &id, Reason::NoSpace);
+		let r = Record::load(&d, "aa", &id).unwrap();
+		assert!(r.saved[&path_hash(&e.path)].doubt.is_some());
+	}
+
+	/// The end of a journal may cut any letter of a name.
+	#[test]
+	fn names_in_any_script_at_the_end_of_a_journal() {
+		for name in ["ğ", "日本", "🎮🎮🎮"] {
+			for pad in 0..16 {
+				let d = test_dir("store-script");
+				let peer = hex(&[7; 32]);
+				let mut r = Record::create(&d, head(&d, &peer)).unwrap();
+				r.add_dir("x", &format!("{}{}", name.repeat(6), "a".repeat(pad)))
+					.unwrap();
+				std::fs::write(r.part_file(), b"x").unwrap();
+				let (id, part) = (r.head.id.clone(), r.part_file());
+				drop(r);
+				assert_eq!(stored(&d).len(), 1);
+				assert!(started(&d, &peer, &id).is_some());
+				match pad % 3 {
+					0 => discard(&d, &peer, &id),
+					1 => forget_peer(&d, &[7; 32]),
+					_ => {
+						std::thread::sleep(Duration::from_millis(5));
+						sweep(&d, Duration::ZERO);
+					}
+				}
+				assert!(stored(&d).is_empty() && !part.exists(), "{name} {pad}");
+			}
+		}
 	}
 
 	#[test]

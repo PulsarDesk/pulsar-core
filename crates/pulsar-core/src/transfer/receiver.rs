@@ -135,7 +135,7 @@ fn receive(
 		// The app wants it somewhere else now; or it was complete, and all of it is gone.
 		store::forget(dir, peer, id);
 	}
-	let journal = match Journal::load(dir, peer, id) {
+	let mut journal = match Journal::load(dir, peer, id) {
 		Some(j) => j,
 		None => {
 			let root = &target.folder;
@@ -191,6 +191,20 @@ fn receive(
 		// It began while the app still allowed updates.
 		journal.discard();
 		return Err(Reason::Refused);
+	}
+	if going_on {
+		// Reading back what is there took a while, and the next step makes files.
+		if let Err(why) = may_write(
+			&config,
+			peer,
+			id,
+			&journal.head.target,
+			&journal.head.target.folder,
+			0,
+		) {
+			journal.stopped(why);
+			return Err(why);
+		}
 	}
 	let mut s = Saver::new(journal, config);
 	(s.clock, s.modern) = (clock, inc.modern);

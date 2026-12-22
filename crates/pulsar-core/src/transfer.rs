@@ -478,7 +478,8 @@ pub struct Config {
 	/// [`Reason::ReadOnly`] and [`Reason::NoSpace`] it can go on later; [`Reason::Refused`] ends it.
 	/// Default: [`accept_requested`].
 	pub accept: Accept,
-	/// Asked before each write to a target folder, with at most 4 MiB: is the drive still there,
+	/// Asked before each file or folder that is made in a target folder, and before each write, with
+	/// at most 4 MiB: is the drive still there,
 	/// and is it the same one? A mount point stays behind as an ordinary folder when its drive is
 	/// pulled out. `Err` stops the transfer with that reason, as in [`accept`](Self::accept). Also
 	/// asked after a write failed, for the better reason. Default: `None`.
