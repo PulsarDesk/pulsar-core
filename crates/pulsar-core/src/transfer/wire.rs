@@ -176,6 +176,8 @@ impl Bytes<'_> {
 pub const PIECE: usize = 64 * 1024;
 /// A checksum follows each block of a file, and a copy goes on from a block border.
 pub const BLOCK: u64 = 4 * 1024 * 1024;
+/// The reset code of a transfer that waits for an answer. Older versions take it for `Other`.
+pub const ASKED: u8 = 250;
 /// Larger records are not ours: the peer is broken or hostile.
 const RECORD_MAX: usize = PIECE + 1024;
 
@@ -193,6 +195,14 @@ pub struct Entry {
 	/// May be run (Unix).
 	#[serde(default)]
 	pub exec: bool,
+	/// When the sender's file system last saw a change of any kind, by its clock (ms since 1970,
+	/// 0 = unknown). Only told for an update, see [`Control::Accept`].
+	#[serde(default, skip_serializing_if = "zero")]
+	pub changed: i64,
+}
+
+fn zero(n: &i64) -> bool {
+	*n == 0
 }
 
 /// A file or folder that was not copied, and why.
@@ -200,6 +210,24 @@ pub struct Entry {
 pub struct Problem {
 	pub path: String,
 	pub reason: super::Reason,
+	/// In an update: what is wrong with the file that is there. `reason` is `DiskError` then.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub obstacle: Option<super::Obstacle>,
+}
+
+impl Problem {
+	pub(super) fn new(path: String, reason: super::Reason) -> Self {
+		Self {
+			path,
+			reason,
+			obstacle: None,
+		}
+	}
+
+	/// In English, for a list of what was left out.
+	pub fn text(&self) -> &'static str {
+		self.obstacle.map_or(self.reason.text(), |o| o.text())
+	}
 }
 
 /// Records of a pipe, in order. JSON for what is rare and may grow (unknown fields are ignored),
@@ -216,6 +244,16 @@ pub enum Control {
 		dest: String,
 		#[serde(default)]
 		folder: bool,
+		/// What to do about a folder that is there: `ask`, `update`, else a new copy. Its presence
+		/// says that the sender knows the update records.
+		#[serde(default)]
+		existing: Option<String>,
+		/// The folders at the top of the transfer.
+		#[serde(default)]
+		folders: Vec<String>,
+		/// The sender's clock, ms since 1970.
+		#[serde(default)]
+		now: i64,
 	},
 	/// First record from the side that wants files: send me `path` as transfer `id`. An empty
 	/// path: go on with the unfinished transfer `id` of yours.
@@ -223,7 +261,14 @@ pub enum Control {
 	/// First record of a sender that gave up a transfer earlier: forget what is there of it.
 	Drop { id: String },
 	/// The receiver takes the offer (a refusal is a [`Frame::Reset`]).
-	Accept {},
+	Accept {
+		/// It goes into a folder that exists: tell [`Entry::changed`].
+		#[serde(default)]
+		update: bool,
+	},
+	/// Receiver, instead of [`Control::Accept`]: these folders exist, ask. Nothing was written; the
+	/// sender ends the pipe with [`ASKED`] and offers again once it knows.
+	Exists { folders: Vec<String> },
 	/// Counted so far; `done`: that is all.
 	Totals { files: u64, bytes: u64, done: bool },
 	/// The next entry. Files are numbered from 0 in this order (folders are not).
@@ -234,16 +279,43 @@ pub enum Control {
 		from: u64,
 		#[serde(default)]
 		tail: String,
+		/// Update: the file there has this many bytes (0 = there is none, or it does not matter).
+		/// Blocks that match it are answered with [`Control::Same`].
+		#[serde(default)]
+		old: u64,
+		/// ... and is of one block with this checksum (hex).
+		#[serde(default)]
+		sum: String,
+		/// ... and cannot be replaced: end it at the first difference.
+		#[serde(default)]
+		check: Option<super::Obstacle>,
 	},
 	/// Receiver: it is here already, or cannot be saved (`problem`).
 	Skip {
 		#[serde(default)]
 		problem: Option<super::Reason>,
+		#[serde(default)]
+		obstacle: Option<super::Obstacle>,
 	},
 	/// Data of the next wanted file follows, from byte `from`.
-	Begin { from: u64 },
+	/// `compare` (not 0): blocks are compared first, the receiver sends a [`Control::Sum`] with this
+	/// number for each one that its old file has whole.
+	Begin {
+		from: u64,
+		#[serde(default)]
+		compare: u32,
+	},
+	/// Receiver: checksum (hex) of the next block of its old file, "" when it cannot be read.
+	Sum { of: u32, sum: String },
+	/// The next block is the one the old file has.
+	Same {},
 	/// The file is through. `ok = false`: discard it (it changed or could not be read).
-	End { ok: bool },
+	/// `differs`: that is so, and the receiver said it cannot replace it.
+	End {
+		ok: bool,
+		#[serde(default)]
+		differs: bool,
+	},
 	/// Sender: this was not copied.
 	Problem(Problem),
 	/// Sender: nothing follows.
@@ -405,11 +477,15 @@ mod tests {
 				name: "ü".into(),
 				dest: String::new(),
 				folder: true,
+				existing: Some("ask".into()),
+				folders: vec!["ü".into()],
+				now: 5,
 			}),
 			Record::Data(vec![1; PIECE]),
 			Record::Check([9; 32]),
 			Record::Control(Control::Skip {
 				problem: Some(crate::transfer::Reason::Unreadable),
+				obstacle: None,
 			}),
 		];
 		let mut bytes: Vec<u8> = recs[..2].iter().flat_map(Record::encode).collect();
@@ -429,6 +505,66 @@ mod tests {
 			}
 			assert_eq!(got, recs, "split in {step}");
 		}
+	}
+
+	/// What versions before the update records send, and what they make of ours.
+	#[test]
+	fn records_of_the_first_version() {
+		let read = |s: &str| serde_json::from_str::<Control>(s).unwrap();
+		assert_eq!(
+			read(r#"{"offer":{"id":"a","name":"b","dest":"","folder":true}}"#),
+			Control::Offer {
+				id: "a".into(),
+				name: "b".into(),
+				dest: String::new(),
+				folder: true,
+				existing: None,
+				folders: vec![],
+				now: 0
+			}
+		);
+		assert_eq!(read(r#"{"accept":{}}"#), Control::Accept { update: false });
+		assert_eq!(
+			read(r#"{"begin":{"from":0}}"#),
+			Control::Begin {
+				from: 0,
+				compare: 0
+			}
+		);
+		assert_eq!(
+			read(r#"{"end":{"ok":true}}"#),
+			Control::End {
+				ok: true,
+				differs: false
+			}
+		);
+		assert!(matches!(
+			read(r#"{"want":{"from":0,"tail":""}}"#),
+			Control::Want {
+				old: 0,
+				check: None,
+				..
+			}
+		));
+		// The same shapes, for the readers of that version, which ignore fields they do not know.
+		let is = |c: Control, shape: &str| {
+			let v = serde_json::to_value(c).unwrap();
+			let (k, body) = v.as_object().unwrap().iter().next().unwrap();
+			assert_eq!(k, shape);
+			assert!(body.is_object());
+		};
+		is(Control::Accept { update: true }, "accept");
+		is(
+			Control::End {
+				ok: false,
+				differs: true,
+			},
+			"end",
+		);
+		assert_eq!(
+			super::super::Reason::from_code(ASKED),
+			super::super::Reason::Other
+		);
 	}
 
 	#[test]

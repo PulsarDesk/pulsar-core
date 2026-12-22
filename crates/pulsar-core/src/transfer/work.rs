@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 use super::wire::{Control, Problem, Record, Records};
-use super::{Config, Reason, State, Status, PROBLEMS_KEPT};
+use super::{Config, Question, Reason, State, Status, PROBLEMS_KEPT};
 
 /// Tells a worker to end, and why.
 #[derive(Default)]
 pub struct Stop {
 	on: AtomicBool,
+	asked: AtomicBool,
 	why: Mutex<Option<Reason>>,
 }
 
@@ -25,6 +26,14 @@ impl Stop {
 	pub fn stop(&self, why: Reason) {
 		self.why.lock().unwrap().get_or_insert(why);
 		self.on.store(true, SeqCst);
+	}
+	/// The other side ended it to ask its user (see [`Asked`]).
+	pub fn asked(&self) {
+		self.asked.store(true, SeqCst);
+		self.stop(Reason::Other);
+	}
+	pub fn was_asked(&self) -> bool {
+		self.asked.load(SeqCst)
 	}
 	pub fn on(&self) -> bool {
 		self.on.load(SeqCst)
@@ -39,6 +48,38 @@ impl Stop {
 pub enum End {
 	Done,
 	Stopped(Reason),
+	/// It waits for an answer, see [`Asked`]. `told`: the peer knows what that is.
+	Asked {
+		told: bool,
+	},
+}
+
+/// A transfer that waits for an answer, on either side. Not part of [`Status`], which the apps
+/// also build themselves.
+#[derive(Clone, Debug)]
+pub struct Asked {
+	pub question: Question,
+	pub name: String,
+	pub outgoing: bool,
+}
+
+static ASKED: LazyLock<Mutex<HashMap<(String, String), Asked>>> = LazyLock::new(Mutex::default);
+
+impl Asked {
+	pub fn set(self, peer: &str, id: &str) {
+		ASKED.lock().unwrap().insert((peer.into(), id.into()), self);
+	}
+	pub fn get(peer: &str, id: &str) -> Option<Self> {
+		let key = (peer.to_string(), id.to_string());
+		ASKED.lock().unwrap().get(&key).cloned()
+	}
+	pub fn forget(peer: &str) {
+		ASKED.lock().unwrap().retain(|k, _| k.0 != peer);
+	}
+	pub fn take(peer: &str, id: &str) -> Option<Self> {
+		let key = (peer.to_string(), id.to_string());
+		ASKED.lock().unwrap().remove(&key)
+	}
 }
 
 /// A worker's end of its pipe.
@@ -112,6 +153,10 @@ impl Port {
 /// Collects the state of a transfer and tells the app about it, not too often.
 pub struct Reporter {
 	pub status: Status,
+	/// It ended to ask this.
+	pub question: Option<Question>,
+	/// The peer knows the update records.
+	pub modern: bool,
 	config: Config,
 	told: Option<Instant>,
 	/// (time, bytes) for the speed.
@@ -139,6 +184,8 @@ impl Reporter {
 				saved_as: None,
 				confirmed: true,
 			},
+			question: None,
+			modern: true,
 			config,
 			told: None,
 			mark: (Instant::now(), 0),
@@ -189,6 +236,19 @@ impl Reporter {
 	}
 
 	pub fn finish(&mut self, r: Result<(), Reason>) -> End {
+		if let (Some(question), Err(Reason::Other)) = (self.question.take(), &r) {
+			let s = &self.status;
+			let (name, outgoing) = (s.name.clone(), s.outgoing);
+			Asked {
+				question,
+				name,
+				outgoing,
+			}
+			.set(&s.peer, &s.id);
+			(self.status.state, self.status.bytes_per_s) = (State::Waiting, 0);
+			self.tell();
+			return End::Asked { told: self.modern };
+		}
 		match r {
 			Ok(()) => {
 				self.set(State::Done);

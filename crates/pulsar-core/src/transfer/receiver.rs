@@ -1,25 +1,30 @@
 //! The side that saves. Runs on its own thread; everything it reads is untrusted.
 //!
 //! A file is written to one partial file in the target folder and gets its name once it is
-//! complete and checked, so a name that shows is a whole file. Nothing that was there before is
-//! ever replaced: a taken name gets a number, compared the way the file system compares (so also
+//! complete and checked, so a name that shows is a whole file. A new copy never replaces what was
+//! there before: a taken name gets a number, compared the way the file system compares (so also
 //! `Data` and `data` on Windows). Only a file this same transfer saved earlier is replaced, when
 //! the source changed since.
+//!
+//! An update of a folder that exists (`Head::update`) looks at each file there first: the same is
+//! left alone, a different one is replaced in one step, and what cannot be is left and reported.
+//! It never goes through a link, and asks [`Config::overwrite`] about every path.
 
-use std::collections::{HashMap, VecDeque};
-use std::fs::File;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
+use super::existing::{self, Names};
 use super::paths::{self, Rules};
 use super::store::{self, Head, Record as Journal};
 use super::wire::{Control, Entry, Problem, Record, BLOCK};
 use super::work::{Claim, End, Port, Reporter};
-use super::{Config, Offer, Reason, State};
+use super::{Config, Existing, Obstacle, Offer, Question, Reason, State};
 
 /// Free space that is left alone.
 pub const SPARE: u64 = 32 * 1024 * 1024;
@@ -28,6 +33,10 @@ const FLUSH_EVERY: u64 = 64 * 1024 * 1024;
 const FLUSH_FILE: u64 = 4 * 1024 * 1024;
 /// Entries that wait for their data. The sender announces fewer.
 const AHEAD_MAX: usize = 100_000;
+/// Blocks of an old file whose checksums are told ahead of the sender's answers.
+const COMPARE_AHEAD: u64 = 16;
+/// Offered names that become one and the same here get this many numbers in an update.
+const NUMBERS: u32 = 100;
 
 /// Finding a free name and taking it is one step for all transfers of this process.
 static NAMING: Mutex<()> = Mutex::new(());
@@ -41,11 +50,23 @@ pub struct Incoming {
 	pub folder: bool,
 	/// We fetched it: save it here.
 	pub into: Option<PathBuf>,
+	/// ... by this name.
+	pub wanted: Option<String>,
+	/// What to do about folders that are there: we said so (`into` is set), or the sender (`None`:
+	/// it does not know the question).
+	pub existing: Option<Existing>,
+	/// The sender knows the update records.
+	pub modern: bool,
+	/// The folders at the top of it.
+	pub folders: Vec<String>,
+	/// The sender's clock when it offered this (ms), 0 = unknown.
+	pub now: i64,
 }
 
 pub fn run(mut port: Port, inc: Incoming, config: Config) -> End {
 	let name = paths::local_name(&inc.name, Rules { windows: true });
 	let mut report = Reporter::new(config.clone(), &inc.id, &inc.peer, false, &name);
+	report.modern = inc.modern;
 	let r = receive(&mut port, inc, name, config, &mut report);
 	// Stopped from outside: that is the reason, whatever failed because of it.
 	let r = r.map_err(|why| if port.stop.on() { port.stop.why() } else { why });
@@ -60,6 +81,13 @@ fn receive(
 	report: &mut Reporter,
 ) -> Result<(), Reason> {
 	let _claim = Claim::take(format!("in-{}-{}", inc.peer, inc.id), &port.stop)?;
+	// Both clocks now; what the offer took to get here makes the source look newer, never older.
+	let clock = if inc.now > 0 {
+		existing::now_ms() - inc.now
+	} else {
+		0
+	};
+	let requested = inc.into.is_some();
 	let journal = match Journal::load(&config.state_dir, &inc.peer, &inc.id) {
 		Some(j) => j,
 		None => {
@@ -75,18 +103,58 @@ fn receive(
 					(config.accept)(&offer)?
 				}
 			};
+			let mode = match inc.existing {
+				Some(m) if inc.folder && (requested || config.overwrite.is_some()) => m,
+				_ => Existing::NewCopy,
+			};
+			let mut folders = inc.folders;
+			if folders.is_empty() && !inc.modern {
+				folders.push(inc.name);
+			}
+			if let Some(asked) = &inc.wanted {
+				// The other side does not choose which of our folders it changes.
+				let local = |f: &str| paths::local_name(f, Rules { windows: true }).to_lowercase();
+				folders.retain(|f| local(f) == asked.to_lowercase());
+			}
+			if mode != Existing::NewCopy {
+				folders.retain(|f| can_update(&root, f, &config));
+			}
+			if mode == Existing::Ask && !folders.is_empty() {
+				report.question = Some(Question {
+					folders: folders.clone(),
+					answer_here: requested,
+				});
+				if !requested {
+					// The sender ends it when it has heard this.
+					port.control(Control::Exists { folders })?;
+					let _ = port.next(Duration::from_secs(30))?;
+				}
+				return Err(Reason::Other);
+			}
 			std::fs::create_dir_all(&root).map_err(|e| disk(&e))?;
 			let head = Head {
 				peer: inc.peer,
 				id: inc.id,
 				name,
 				root,
+				update: if mode == Existing::Update {
+					folders
+				} else {
+					Vec::new()
+				},
 			};
 			Journal::create(&config.state_dir, head).map_err(|e| disk(&e))?
 		}
 	};
+	let update = !journal.head.update.is_empty();
+	if update && !requested && config.overwrite.is_none() {
+		// It began while the app still allowed updates.
+		journal.discard();
+		return Err(Reason::Refused);
+	}
 	let mut s = Saver::new(journal, config);
-	port.control(Control::Accept {})?;
+	(s.clock, s.modern) = (clock, inc.modern);
+	port.control(Control::Accept { update })?;
 	report.set(State::Running);
 	let r = s.work(port, report);
 	s.close();
@@ -95,6 +163,27 @@ fn receive(
 		_ => {}
 	}
 	r
+}
+
+/// Is there a real folder of this name that may be updated? Anything else there (a file, a link)
+/// makes the copy a new one.
+fn can_update(root: &Path, folder: &str, config: &Config) -> bool {
+	let Some([name]) = paths::split(folder)
+		.as_deref()
+		.map(<[&str; 1]>::try_from)
+		.and_then(Result::ok)
+	else {
+		return false;
+	};
+	let name = paths::local_name(name, paths::probe(root));
+	let is_dir = std::fs::symlink_metadata(root.join(&name)).is_ok_and(|m| m.is_dir());
+	let real = is_dir.then(|| Names::default().real(root, &name)).flatten();
+	real.is_some_and(|n| {
+		config
+			.overwrite
+			.as_ref()
+			.is_none_or(|may| may(&root.join(n)))
+	})
 }
 
 pub fn disk(e: &std::io::Error) -> Reason {
@@ -110,9 +199,115 @@ pub fn disk(e: &std::io::Error) -> Reason {
 	}
 }
 
+/// Why something was not saved.
+enum Fail {
+	/// The transfer stops.
+	Stop(Reason),
+	/// Only this file (or folder) is left out.
+	Leave(Reason, Option<Obstacle>),
+}
+
+impl From<Reason> for Fail {
+	fn from(r: Reason) -> Self {
+		match r {
+			// The disk does not take this name, or its path is too long.
+			Reason::BadName => Fail::Leave(r, None),
+			r => Fail::Stop(r),
+		}
+	}
+}
+
+const IN_THE_WAY: Fail = Fail::Leave(Reason::DiskError, Some(Obstacle::InTheWay));
+
+/// An error at one place of a folder that exists: others may work.
+fn at_one_place(e: &std::io::Error) -> Fail {
+	if existing::in_use(e) {
+		return Fail::Leave(Reason::DiskError, Some(Obstacle::InUse));
+	}
+	match e.kind() {
+		ErrorKind::PermissionDenied
+		| ErrorKind::ReadOnlyFilesystem
+		| ErrorKind::CrossesDevices
+		| ErrorKind::NotADirectory => {
+			tracing::warn!(%e, "transfer: a file of the updated folder could not be written");
+			Fail::Leave(Reason::DiskError, None)
+		}
+		// Something took its place just now.
+		ErrorKind::IsADirectory | ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists => {
+			IN_THE_WAY
+		}
+		_ => disk(e).into(),
+	}
+}
+
+/// What is at a place of an updated folder. Paths are relative to the target, with real names.
+enum Spot {
+	Free(String),
+	File(String, Metadata),
+	Dir(String),
+	/// A link, a device, or another file's short name.
+	Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compared {
+	Same,
+	Different,
+	/// The same size, but only the content can tell.
+	Unsure,
+}
+
+/// What an update found in a file's place.
+enum Found {
+	Same,
+	/// See [`Wanted`].
+	Compare((PathBuf, u64, Option<[u8; 32]>), Option<Obstacle>),
+}
+
+/// A wanted file, in the order they come.
+struct Wanted {
+	entry: Entry,
+	/// Where it may start.
+	from: u64,
+	/// To compare: the file here, its size, and its checksum if it is a small one.
+	old: Option<(PathBuf, u64, Option<[u8; 32]>)>,
+	/// It cannot be replaced; only compared.
+	locked: Option<Obstacle>,
+}
+
+/// The file that is there, while the offered one is compared with it.
+struct Old {
+	path: PathBuf,
+	size: u64,
+	file: Option<File>,
+	/// The number of this comparison, see [`Control::Begin`].
+	id: u32,
+	/// The checksums up to here are told; those the sender has not answered yet.
+	told: u64,
+	sums: VecDeque<Option<[u8; 32]>>,
+	/// Blocks from the start that are the same, as long as nothing had to be written.
+	same: Vec<[u8; 32]>,
+	buf: Vec<u8>,
+}
+
+impl Old {
+	/// Checksum of a block; `None`: it cannot be read.
+	fn sum(&mut self, at: u64, len: u64) -> Option<[u8; 32]> {
+		if self.file.is_none() {
+			self.file = File::open(&self.path).ok();
+		}
+		existing::sum(self.file.as_mut()?, at, len, &mut self.buf).ok()
+	}
+}
+
 struct Current {
 	entry: Entry,
-	file: File,
+	/// The partial file. `None`: a comparison that has found no difference yet.
+	file: Option<File>,
+	old: Option<Old>,
+	locked: Option<Obstacle>,
+	/// The old file changed while it was used: what follows is thrown away.
+	spoiled: bool,
 	at: u64,
 	block: Sha256,
 	in_block: u64,
@@ -179,18 +374,33 @@ struct Saver {
 	config: Config,
 	root: PathBuf,
 	rules: Rules,
-	/// Wanted files in the order they come, with where they start.
-	queue: VecDeque<(Entry, u64)>,
+	queue: VecDeque<Wanted>,
 	current: Option<Current>,
 	numbers: Numbers,
 	free: Option<(Instant, u64)>,
 	/// What the sender counted, to refuse early what will not fit.
 	bytes_total: u64,
+	/// The peer knows the update records.
+	modern: bool,
+	/// What to add to the sender's times to get ours (ms).
+	clock: i64,
+	/// Update: how coarse times are here.
+	step: i64,
+	names: Names,
+	/// Update: which offered file (path hash) has which place here (hash of the path here).
+	claimed: HashMap<u64, u64>,
+	/// Update: folders [`Config::overwrite`] agreed to.
+	agreed: HashSet<String>,
 }
 
 impl Saver {
 	fn new(journal: Journal, config: Config) -> Self {
 		let root = journal.head.root.clone();
+		let step = if !journal.head.update.is_empty() {
+			existing::time_step(&root)
+		} else {
+			1
+		};
 		Self {
 			rules: paths::probe(&root),
 			root,
@@ -201,13 +411,24 @@ impl Saver {
 			numbers: Numbers::new(),
 			free: None,
 			bytes_total: 0,
+			modern: false,
+			clock: 0,
+			step,
+			names: Names::default(),
+			claimed: HashMap::new(),
+			agreed: HashSet::new(),
 		}
 	}
 
 	fn work(&mut self, port: &mut Port, report: &mut Reporter) -> Result<(), Reason> {
 		let mut told = Instant::now();
 		loop {
-			let rec = port.next(Duration::from_millis(250))?;
+			let wait = if self.compare_ahead(port)? {
+				Duration::ZERO
+			} else {
+				Duration::from_millis(250)
+			};
+			let rec = port.next(wait)?;
 			if told.elapsed() >= Duration::from_millis(250) {
 				told = Instant::now();
 				port.control(Control::Progress {
@@ -219,7 +440,7 @@ impl Saver {
 			match rec {
 				None => {}
 				Some(Record::Data(d)) => {
-					self.data(&d)?;
+					self.data(&d, port, report)?;
 					report.status.bytes += d.len() as u64;
 				}
 				Some(Record::Check(sum)) => self.check(&sum)?,
@@ -228,19 +449,25 @@ impl Saver {
 						(report.status.files_total, report.status.bytes_total) =
 							(Some(files), Some(bytes));
 						self.bytes_total = bytes;
-						self.fits(bytes.saturating_sub(report.status.bytes))?;
+						// How much of an update is there already shows only file by file.
+						if !self.updates() {
+							self.fits(bytes.saturating_sub(report.status.bytes))?;
+						}
 					}
 					Control::Entry(e) => {
 						if let Some(reply) = self.entry(e, report)? {
 							port.control(reply)?;
 						}
 					}
-					Control::Begin { from } => {
-						let e = self.begin(from)?;
+					Control::Begin { from, compare } => {
+						let e = self.begin(from, compare)?;
 						report.status.current = e;
 						report.status.bytes += from;
 					}
-					Control::End { ok } => self.end(ok, report)?,
+					Control::Same {} => {
+						report.status.bytes += self.same(port, report)?;
+					}
+					Control::End { ok, differs } => self.end(ok, differs, port, report)?,
 					Control::Problem(p) => {
 						let path = p.path.chars().take(4096).collect();
 						report.problem(Problem { path, ..p });
@@ -277,31 +504,187 @@ impl Saver {
 	}
 
 	/// A folder of the transfer, made if needed: its path here, relative to the target.
-	fn dir(&mut self, names: &[&str], report: &mut Reporter) -> Result<String, Reason> {
+	fn dir(&mut self, names: &[&str], report: &mut Reporter) -> Result<String, Fail> {
 		if names.is_empty() {
 			return Ok(String::new());
 		}
 		let sent = names.join("/");
 		let parent = self.dir(&names[..names.len() - 1], report)?;
-		if let Some(here) = self.journal.dirs.get(&sent) {
-			// Ours from before, unless somebody put a link there since (or above it).
-			let below = here.rsplit_once('/').map_or("", |(p, _)| p) == parent;
-			if below && std::fs::symlink_metadata(self.at(here)).is_ok_and(|m| m.is_dir()) {
-				if names.len() == 1 {
-					report.status.saved_as.get_or_insert(self.root.join(here));
+		let known = self.journal.dirs.get(&sent);
+		// Ours from before, unless somebody put a link there since (or above it).
+		let known = known
+			.filter(|h| h.rsplit_once('/').map_or("", |(p, _)| p) == parent)
+			.cloned();
+		let there = known
+			.as_ref()
+			.map(|h| std::fs::symlink_metadata(self.at(h)));
+		let here = match (known, there) {
+			(Some(h), Some(Ok(m))) if m.is_dir() => {
+				if !self.may_dir(&h) {
+					return Err(Fail::Leave(Reason::Refused, None));
 				}
-				return Ok(here.clone());
+				h
 			}
-		}
-		let name = paths::local_name(names[names.len() - 1], self.rules);
-		let here = free_name(&self.root, &parent, &name, true, &mut self.numbers, |p| {
-			std::fs::create_dir(p)
-		})?;
-		self.journal.add_dir(&sent, &here).map_err(|e| disk(&e))?;
+			_ => {
+				let name = paths::local_name(names[names.len() - 1], self.rules);
+				let here = if self.updates() {
+					self.update_dir(&parent, &name, (names.len() == 1).then_some(names[0]))?
+				} else {
+					self.new_dir(&parent, &name)?
+				};
+				self.journal.add_dir(&sent, &here).map_err(|e| disk(&e))?;
+				here
+			}
+		};
 		if names.len() == 1 {
 			report.status.saved_as.get_or_insert(self.root.join(&here));
 		}
 		Ok(here)
+	}
+
+	fn new_dir(&mut self, parent: &str, name: &str) -> Result<String, Reason> {
+		free_name(&self.root, parent, name, true, &mut self.numbers, |p| {
+			std::fs::create_dir(p)
+		})
+	}
+
+	/// The folder of this name in an update: the one that is there, or a new one.
+	/// `top`: what it was offered as, at the top of the transfer.
+	fn update_dir(&mut self, parent: &str, name: &str, top: Option<&str>) -> Result<String, Fail> {
+		// Only what the question or the offer named is agreed to.
+		let agreed = top.is_none_or(|t| self.journal.head.update.iter().any(|u| u == t));
+		match self.look(parent, name) {
+			Spot::Dir(_) if !agreed => Ok(self.new_dir(parent, name)?),
+			Spot::Dir(h) if self.may_dir(&h) => Ok(h),
+			Spot::Free(h) if self.may_dir(&h) => {
+				let path = self.at(&h);
+				std::fs::create_dir(&path).map_err(|e| at_one_place(&e))?;
+				self.names.add(&path);
+				Ok(h)
+			}
+			// What the user picked goes beside what cannot be updated, as in a new copy.
+			_ if top.is_some() => {
+				let h = self.new_dir(parent, name)?;
+				self.names.add(&self.at(&h));
+				Ok(h)
+			}
+			Spot::Dir(_) | Spot::Free(_) => Err(Fail::Leave(Reason::Refused, None)),
+			_ => Err(IN_THE_WAY),
+		}
+	}
+
+	fn updates(&self) -> bool {
+		!self.journal.head.update.is_empty()
+	}
+
+	/// May this path of an updated folder be written to?
+	fn may(&self, here: &str) -> bool {
+		!self.updates()
+			|| self
+				.config
+				.overwrite
+				.as_ref()
+				.is_none_or(|may| may(&self.at(here)))
+	}
+
+	fn may_dir(&mut self, here: &str) -> bool {
+		if self.agreed.contains(here) {
+			return true;
+		}
+		let yes = self.may(here);
+		if yes {
+			self.agreed.insert(here.into());
+		}
+		yes
+	}
+
+	/// What is at `name` in the folder `parent`, which is a real one.
+	fn look(&mut self, parent: &str, name: &str) -> Spot {
+		let below = |n: &str| {
+			if parent.is_empty() {
+				n.to_string()
+			} else {
+				format!("{parent}/{n}")
+			}
+		};
+		let dir = self.at(parent);
+		let Ok(m) = std::fs::symlink_metadata(dir.join(name)) else {
+			return Spot::Free(below(name));
+		};
+		match self.names.real(&dir, name) {
+			Some(n) if m.is_dir() => Spot::Dir(below(&n)),
+			Some(n) if m.is_file() => Spot::File(below(&n), m),
+			_ => Spot::Blocked,
+		}
+	}
+
+	/// The place of an offered file in an update. Two that the file system here cannot tell apart
+	/// (`a` and `A` on Windows) must not replace each other: the second gets a number.
+	fn spot(&mut self, parent: &str, name: &str, e: &Entry) -> Spot {
+		let sent = store::path_hash(&e.path);
+		for n in 0..=NUMBERS {
+			let numbered = paths::numbered(name, n, false);
+			let spot = self.look(parent, if n == 0 { name } else { &numbered });
+			let here = match &spot {
+				Spot::Free(h) | Spot::File(h, _) => h,
+				_ if n == 0 => return spot,
+				_ => continue,
+			};
+			let place = store::path_hash(here);
+			match self.claimed.get(&place) {
+				Some(s) if *s == sent => return spot,
+				Some(_) => continue,
+				None => {}
+			}
+			// A numbered name that is there may be the user's own file, unless it looks like this
+			// one from an earlier copy.
+			let ours = match &spot {
+				Spot::File(h, m) if n > 0 => {
+					self.journal.named.get(&sent) == Some(h)
+						|| m.len() == e.size && self.same_time(e, m)
+				}
+				_ => true,
+			};
+			if ours {
+				self.claimed.insert(place, sent);
+				return spot;
+			}
+		}
+		Spot::Blocked
+	}
+
+	/// The same last change: the offered time, or what the file system here makes of it.
+	fn same_time(&self, e: &Entry, m: &Metadata) -> bool {
+		let here = existing::mtime(m);
+		let off = (here - e.mtime).abs();
+		e.mtime > 0 && (off == 0 || off < self.step && here % self.step == 0)
+	}
+
+	/// Is the file here the offered one? Decided by size and times, which cost nothing.
+	fn compare(&self, e: &Entry, here: &str, m: &Metadata) -> Compared {
+		if m.len() != e.size {
+			return Compared::Different;
+		}
+		if e.size == 0 {
+			return Compared::Same;
+		}
+		match self.journal.saved.get(&store::path_hash(&e.path)) {
+			// This transfer saved it. (Another size: it did, but the machine may have lost power.)
+			Some(s) if *s == (store::signature(e), e.size) => return Compared::Same,
+			Some((0, u64::MAX)) => return Compared::Unsure,
+			_ => {}
+		}
+		// A coarse clock proves less; then the sender's other time has to help.
+		let known = e.changed > 0;
+		if !self.same_time(e, m) || self.step > 10 && !known && existing::mtime(m) != e.mtime {
+			return Compared::Unsure;
+		}
+		// Changed after it was copied, though the time says it is old: some program put that back.
+		let placed = existing::placed(&self.at(here), m);
+		if known && placed > 0 && e.changed + self.clock > placed {
+			return Compared::Unsure;
+		}
+		Compared::Same
 	}
 
 	/// Where a file of this transfer was saved, if its place says so.
@@ -327,31 +710,37 @@ impl Saver {
 		};
 		if e.dir {
 			return match self.dir(&names, report) {
-				Err(Reason::BadName) => {
-					report.problem(Problem {
-						path: e.path,
-						reason: Reason::BadName,
-					});
+				Err(f) => {
+					self.leave(e.path, f, report)?;
 					Ok(None)
 				}
-				r => r.map(|_| None),
+				Ok(_) => Ok(None),
 			};
 		}
 		if self.queue.len() >= AHEAD_MAX || i64::try_from(e.size).is_err() {
 			return Err(Reason::Protocol);
 		}
-		match self.dir(&names[..names.len() - 1], report) {
-			Err(Reason::BadName) => {
-				report.problem(Problem {
-					path: e.path,
-					reason: Reason::BadName,
-				});
-				return Ok(Some(Control::Skip {
-					problem: Some(Reason::BadName),
-				}));
-			}
-			r => r?,
+		let parent = match self.dir(&names[..names.len() - 1], report) {
+			Err(f) => return self.leave(e.path, f, report).map(Some),
+			Ok(p) => p,
 		};
+		let single = names.len() == 1;
+		if self.updates() && !single {
+			let name = paths::local_name(names[names.len() - 1], self.rules);
+			return match self.update_file(&e, &parent, &name, report) {
+				Err(f) => self.leave(e.path, f, report).map(Some),
+				Ok(None) => Ok(Some(self.want(e, None, None))),
+				Ok(Some(Found::Same)) => {
+					report.status.files += 1;
+					report.status.bytes += e.size;
+					Ok(Some(Control::Skip {
+						problem: None,
+						obstacle: None,
+					}))
+				}
+				Ok(Some(Found::Compare(old, locked))) => Ok(Some(self.want(e, Some(old), locked))),
+			};
+		}
 		let sig = store::signature(&e);
 		if self
 			.journal
@@ -368,21 +757,119 @@ impl Saver {
 				if names.len() == 1 {
 					report.status.saved_as.get_or_insert(p);
 				}
-				return Ok(Some(Control::Skip { problem: None }));
+				return Ok(Some(Control::Skip {
+					problem: None,
+					obstacle: None,
+				}));
 			}
 		}
+		Ok(Some(self.want(e, None, None)))
+	}
+
+	/// One file or folder is left out, or everything stops. The answer for a file.
+	fn leave(&mut self, path: String, f: Fail, report: &mut Reporter) -> Result<Control, Reason> {
+		match f {
+			Fail::Stop(why) => Err(why),
+			Fail::Leave(reason, obstacle) => {
+				report.problem(Problem {
+					path,
+					reason,
+					obstacle,
+				});
+				Ok(Control::Skip {
+					problem: Some(reason),
+					obstacle,
+				})
+			}
+		}
+	}
+
+	/// What to do with an offered file of an updated folder. `None`: send it.
+	fn update_file(
+		&mut self,
+		e: &Entry,
+		parent: &str,
+		name: &str,
+		report: &mut Reporter,
+	) -> Result<Option<Found>, Fail> {
+		let (here, m) = match self.spot(parent, name, e) {
+			Spot::Free(h) => (h, None),
+			Spot::File(h, m) => (h, Some(m)),
+			Spot::Dir(_) | Spot::Blocked => return Err(IN_THE_WAY),
+		};
+		if !self.may(&here) {
+			return Err(Fail::Leave(Reason::Refused, None));
+		}
+		let Some(m) = m else { return Ok(None) };
+		let mut same = self.compare(e, &here, &m);
+		if same == Compared::Same {
+			return Ok(Some(Found::Same));
+		}
+		if !self.modern {
+			same = Compared::Different;
+		}
+		let path = self.at(&here);
+		let locked = existing::locked(&path, &m);
+		let small = e.size <= BLOCK;
+		if same == Compared::Different {
+			if locked.is_some() {
+				return Err(Fail::Leave(Reason::DiskError, locked));
+			}
+			if small || !self.modern || m.len() == 0 {
+				return Ok(None);
+			}
+			return Ok(Some(Found::Compare((path, m.len(), None), None)));
+		}
+		let mut sum = None;
+		if small {
+			report.status.current.clone_from(&e.path);
+			let read = File::open(&path)
+				.and_then(|mut f| existing::sum(&mut f, 0, e.size, &mut Vec::new()));
+			match (read, locked) {
+				(Ok(s), _) => sum = Some(s),
+				(Err(_), Some(_)) => return Err(Fail::Leave(Reason::DiskError, locked)),
+				(Err(_), None) => return Ok(None),
+			}
+		}
+		Ok(Some(Found::Compare((path, m.len(), sum), locked)))
+	}
+
+	/// Ask for a file, from where the partial file ends if it is of this one.
+	fn want(
+		&mut self,
+		e: Entry,
+		old: Option<(PathBuf, u64, Option<[u8; 32]>)>,
+		locked: Option<Obstacle>,
+	) -> Control {
+		let sig = store::signature(&e);
 		let part = &self.journal.part;
 		// Another large file before it takes the partial file's place.
 		let large = |e: &Entry| e.size > BLOCK;
-		let taken = self.queue.iter().any(|q| large(&q.0))
+		let taken = self.queue.iter().any(|q| large(&q.entry))
 			|| self.current.as_ref().is_some_and(|c| large(&c.entry));
-		let (from, tail) = if !taken && part.of == sig && part.upto > 0 && part.upto <= e.size {
+		let free = !taken && locked.is_none();
+		let (from, tail) = if free && part.of == sig && part.upto > 0 && part.upto <= e.size {
 			(part.upto, part.tail.clone())
 		} else {
 			(0, String::new())
 		};
-		self.queue.push_back((e, from));
-		Ok(Some(Control::Want { from, tail }))
+		let want = Control::Want {
+			from,
+			tail,
+			old: old.as_ref().map_or(0, |o| o.1),
+			sum: old
+				.as_ref()
+				.and_then(|o| o.2)
+				.map_or(String::new(), |s| store::hex(&s)),
+			check: locked,
+		};
+		self.queue.push_back(Wanted {
+			entry: e,
+			from,
+			old,
+			locked,
+		});
+		want
 	}
 
 	/// Would so many more bytes fit?
@@ -411,16 +898,51 @@ impl Saver {
 		}
 	}
 
-	fn begin(&mut self, from: u64) -> Result<String, Reason> {
+	fn begin(&mut self, from: u64, compare: u32) -> Result<String, Reason> {
 		if self.current.is_some() {
 			return Err(Reason::Protocol);
 		}
-		let (entry, offered) = self.queue.pop_front().ok_or(Reason::Protocol)?;
+		let w = self.queue.pop_front().ok_or(Reason::Protocol)?;
 		// The sender may start over, but not anywhere else.
-		if from != 0 && from != offered {
+		if from != 0 && from != w.from || compare > 0 && w.old.is_none() {
 			return Err(Reason::Protocol);
 		}
-		self.fits(entry.size - from)?;
+		let name = w.entry.path.clone();
+		let old = w.old.filter(|_| compare > 0).map(|(path, size, sum)| Old {
+			path,
+			size,
+			file: None,
+			id: compare,
+			told: if sum.is_some() { w.entry.size } else { from },
+			sums: sum.into_iter().map(Some).collect(),
+			same: Vec::new(),
+			buf: Vec::new(),
+		});
+		// A comparison writes nothing before the first difference.
+		let write = from > 0 || old.is_none();
+		self.current = Some(Current {
+			entry: w.entry,
+			file: None,
+			old,
+			locked: w.locked,
+			spoiled: false,
+			at: from,
+			block: Sha256::new(),
+			in_block: 0,
+			unflushed: 0,
+		});
+		// The sender ends a locked one without data.
+		if write && w.locked.is_none() {
+			self.open_part(from)?;
+		}
+		Ok(name)
+	}
+
+	/// Open the partial file of the current one, to go on at `from`.
+	fn open_part(&mut self, from: u64) -> Result<(), Reason> {
+		let c = self.current.as_ref().ok_or(Reason::Protocol)?;
+		let (entry, size) = (c.entry.clone(), c.entry.size);
+		self.fits(size - from)?;
 		let path = self.temp(&entry);
 		let open = || -> std::io::Result<File> {
 			// A link put there by somebody else must not be followed.
@@ -437,34 +959,127 @@ impl Saver {
 			Ok(f)
 		};
 		let file = open().map_err(|e| disk(&e))?;
-		if from == 0 && entry.size > BLOCK {
+		if from == 0 && size > BLOCK {
 			self.journal.start_part(&entry).map_err(|e| disk(&e))?;
 		}
-		let name = entry.path.clone();
-		self.current = Some(Current {
-			entry,
-			file,
-			at: from,
-			block: Sha256::new(),
-			in_block: 0,
-			unflushed: 0,
-		});
-		Ok(name)
+		if let Some(c) = &mut self.current {
+			c.file = Some(file);
+		}
+		Ok(())
 	}
 
-	fn data(&mut self, d: &[u8]) -> Result<(), Reason> {
+	/// Tell the checksum of the next block of the old file. `false`: nothing to do now.
+	fn compare_ahead(&mut self, port: &Port) -> Result<bool, Reason> {
+		let Some(c) = &mut self.current else {
+			return Ok(false);
+		};
+		let (at, size) = (c.at, c.entry.size);
+		let Some(old) = &mut c.old else {
+			return Ok(false);
+		};
+		let len = BLOCK.min(size - old.told);
+		if len == 0 || old.told + len > old.size || old.told > at + COMPARE_AHEAD * BLOCK {
+			return Ok(false);
+		}
+		let sum = old.sum(old.told, len);
+		old.told += len;
+		old.sums.push_back(sum);
+		port.control(Control::Sum {
+			of: old.id,
+			sum: sum.map_or(String::new(), |s| store::hex(&s)),
+		})?;
+		Ok(true)
+	}
+
+	/// The next block is the one the old file has. Returns its length.
+	fn same(&mut self, port: &Port, report: &mut Reporter) -> Result<u64, Reason> {
 		let c = self.current.as_mut().ok_or(Reason::Protocol)?;
+		let len = BLOCK.min(c.entry.size - c.at);
+		let old = c.old.as_mut().ok_or(Reason::Protocol)?;
+		let Some(Some(sum)) = old.sums.pop_front() else {
+			return Err(Reason::Protocol);
+		};
+		if c.in_block != 0 || len == 0 || c.at + len > old.size {
+			return Err(Reason::Protocol);
+		}
+		if c.file.is_none() {
+			old.same.push(sum);
+			c.at += len;
+		} else {
+			self.copy_block(len, &sum, port, report)?;
+		}
+		Ok(len)
+	}
+
+	/// The first difference: the blocks that were the same go into a new partial file.
+	fn write_same(&mut self, port: &Port, report: &mut Reporter) -> Result<(), Reason> {
+		let c = self.current.as_mut().ok_or(Reason::Protocol)?;
+		let old = c.old.as_mut().ok_or(Reason::Protocol)?;
+		if c.locked.is_some() {
+			return Err(Reason::Protocol);
+		}
+		let same = std::mem::take(&mut old.same);
+		c.at = 0;
+		let size = c.entry.size;
+		self.open_part(0)?;
+		for sum in same {
+			let at = self.current.as_ref().map_or(0, |c| c.at);
+			self.copy_block(BLOCK.min(size - at), &sum, port, report)?;
+		}
+		Ok(())
+	}
+
+	/// Take a block from the old file, if it is still what was compared.
+	fn copy_block(
+		&mut self,
+		len: u64,
+		sum: &[u8; 32],
+		port: &Port,
+		report: &mut Reporter,
+	) -> Result<(), Reason> {
+		// Gigabytes may be copied here before the next record is looked at.
+		if port.stop.on() {
+			return Err(port.stop.why());
+		}
+		report.tick();
+		let c = self.current.as_mut().ok_or(Reason::Protocol)?;
+		let old = c.old.as_mut().ok_or(Reason::Protocol)?;
+		if !c.spoiled && old.sum(c.at, len) != Some(*sum) {
+			c.spoiled = true;
+		}
+		c.at += len;
+		if c.spoiled {
+			return Ok(());
+		}
+		if let Some(f) = &self.config.before_write {
+			f(len as usize).map_err(|e| disk(&e))?;
+		}
+		let file = c.file.as_mut().ok_or(Reason::Protocol)?;
+		file.write_all(&old.buf).map_err(|e| disk(&e))?;
+		self.block_done(len, sum)
+	}
+
+	fn data(&mut self, d: &[u8], port: &Port, report: &mut Reporter) -> Result<(), Reason> {
+		let c = self.current.as_ref().ok_or(Reason::Protocol)?;
 		let len = d.len() as u64;
 		if len > c.entry.size - c.at || c.in_block + len > BLOCK {
 			return Err(Reason::Protocol);
 		}
+		if c.file.is_none() {
+			self.write_same(port, report)?;
+		}
+		let c = self.current.as_mut().ok_or(Reason::Protocol)?;
+		c.at += len;
+		c.in_block += len;
+		if c.spoiled {
+			return Ok(());
+		}
 		if let Some(f) = &self.config.before_write {
 			f(d.len()).map_err(|e| disk(&e))?;
 		}
-		c.file.write_all(d).map_err(|e| disk(&e))?;
+		let file = c.file.as_mut().ok_or(Reason::Protocol)?;
+		file.write_all(d).map_err(|e| disk(&e))?;
 		c.block.update(d);
-		c.at += len;
-		c.in_block += len;
 		Ok(())
 	}
 
@@ -473,17 +1088,30 @@ impl Saver {
 		if c.in_block == 0 {
 			return Err(Reason::Protocol);
 		}
+		let len = std::mem::take(&mut c.in_block);
+		if let Some(old) = c.old.as_mut().filter(|o| c.at <= o.size) {
+			// It was told that this block differs.
+			old.sums.pop_front().ok_or(Reason::Protocol)?;
+		}
 		let ours: [u8; 32] = std::mem::take(&mut c.block).finalize().into();
+		if c.spoiled {
+			return Ok(());
+		}
 		if ours != *sum {
 			tracing::warn!(path = ?c.entry.path, at = c.at, "transfer: checksum mismatch");
 			return Err(Reason::Corrupt);
 		}
-		c.unflushed += c.in_block;
-		let whole = std::mem::take(&mut c.in_block) == BLOCK;
-		if whole && c.at < c.entry.size {
+		self.block_done(len, sum)
+	}
+
+	/// A block of the partial file is complete, checked and written.
+	fn block_done(&mut self, len: u64, sum: &[u8; 32]) -> Result<(), Reason> {
+		let c = self.current.as_mut().ok_or(Reason::Protocol)?;
+		c.unflushed += len;
+		if len == BLOCK && c.at < c.entry.size {
 			let flush = c.unflushed >= FLUSH_EVERY;
-			if flush {
-				c.file.sync_data().map_err(|e| disk(&e))?;
+			if let Some(f) = c.file.as_ref().filter(|_| flush) {
+				f.sync_data().map_err(|e| disk(&e))?;
 				c.unflushed = 0;
 			}
 			self.journal.add_block(c.at, sum).map_err(|e| disk(&e))?;
@@ -494,67 +1122,141 @@ impl Saver {
 		Ok(())
 	}
 
-	fn end(&mut self, ok: bool, report: &mut Reporter) -> Result<(), Reason> {
-		let path = self
-			.current
-			.as_ref()
-			.map(|c| c.entry.path.clone())
-			.unwrap_or_default();
-		match self.place(ok, report) {
-			// The disk does not take this name, or its path is too long: only this file is lost.
-			Err(Reason::BadName) => {
-				let _ = std::fs::remove_file(self.journal.part_file());
-				let _ = std::fs::remove_file(self.journal.small_file());
-				report.problem(Problem {
-					path,
-					reason: Reason::BadName,
-				});
-				Ok(())
+	fn end(
+		&mut self,
+		ok: bool,
+		differs: bool,
+		port: &Port,
+		report: &mut Reporter,
+	) -> Result<(), Reason> {
+		let c = self.current.as_ref().ok_or(Reason::Protocol)?;
+		let (path, bytes) = (c.entry.path.clone(), c.at);
+		let (temp, large) = (self.temp(&c.entry), c.entry.size > BLOCK);
+		let locked = c.locked.filter(|_| differs && !ok);
+		let r = match locked {
+			Some(o) => {
+				self.current = None;
+				Err(Fail::Leave(Reason::DiskError, Some(o)))
 			}
-			r => r,
+			None => self.place(ok, port, report),
+		};
+		match r {
+			// Only this file is lost.
+			Err(f @ Fail::Leave(..)) => {
+				let _ = std::fs::remove_file(temp);
+				if large {
+					self.journal.drop_part().map_err(|e| disk(&e))?;
+				}
+				report.status.bytes = report.status.bytes.saturating_sub(bytes);
+				self.leave(path, f, report).map(|_| ())
+			}
+			Err(Fail::Stop(why)) => Err(why),
+			Ok(()) => Ok(()),
 		}
 	}
 
-	fn place(&mut self, ok: bool, report: &mut Reporter) -> Result<(), Reason> {
-		let c = self.current.take().ok_or(Reason::Protocol)?;
-		let e = c.entry;
+	fn place(&mut self, ok: bool, port: &Port, report: &mut Reporter) -> Result<(), Fail> {
+		let c = self.current.as_ref().ok_or(Reason::Protocol)?;
 		if !ok {
 			// It comes again as a new entry, or was given up.
 			report.status.bytes = report.status.bytes.saturating_sub(c.at);
+			self.current = None;
 			return Ok(());
 		}
-		if c.at != e.size || c.in_block != 0 {
-			return Err(Reason::Protocol);
+		if c.at != c.entry.size || c.in_block != 0 {
+			return Err(Reason::Protocol.into());
 		}
-		let part = self.temp(&e);
-		let flushed = e.size >= FLUSH_FILE;
-		if e.mtime > 0 {
-			let t = UNIX_EPOCH
-				.checked_add(Duration::from_millis(e.mtime as u64))
-				.unwrap_or_else(SystemTime::now);
-			// Some file systems cannot; the copy is whole all the same.
-			let _ = c.file.set_modified(t);
+		let unwritten = c.file.is_none();
+		if unwritten && c.old.as_ref().is_some_and(|o| o.size != c.entry.size) {
+			// All of it is the start of the longer file here.
+			self.write_same(port, report)?;
 		}
-		#[cfg(unix)]
-		if e.exec {
-			use std::os::unix::fs::PermissionsExt;
-			if let Ok(m) = c.file.metadata() {
-				let mode = m.permissions().mode() & 0o777;
-				// Whoever may read it may run it, as `chmod +x` does.
-				let _ = c.file.set_permissions(std::fs::Permissions::from_mode(
-					mode | ((mode & 0o444) >> 2),
-				));
-			}
+		let c = self.current.take().ok_or(Reason::Protocol)?;
+		if c.spoiled {
+			return Err(Fail::Leave(Reason::Changed, None));
 		}
-		if flushed {
-			c.file.sync_data().map_err(|e| disk(&e))?;
-		}
-		drop(c.file);
-
+		let e = c.entry;
 		let names = paths::split(&e.path).ok_or(Reason::Protocol)?;
 		let (parents, last) = (&names[..names.len() - 1], names[names.len() - 1]);
 		let parent = self.dir(parents, report)?;
 		let plain = paths::local_name(last, self.rules);
+		let update = self.updates() && names.len() > 1;
+		let time = UNIX_EPOCH.checked_add(Duration::from_millis(e.mtime.max(0) as u64));
+		let time = time.filter(|_| e.mtime > 0);
+		let Some(file) = c.file else {
+			// The old one is the same. With the right time the next look is quicker.
+			let old = c.old.ok_or(Reason::Protocol)?;
+			drop(old.file);
+			if c.locked.is_none() {
+				let open = File::options().write(true).open(&old.path);
+				if let (Ok(f), Some(t)) = (open, time) {
+					let _ = f.set_modified(t);
+				}
+			}
+			self.note(&e, &parent, &plain, &old.path, true)?;
+			report.status.files += 1;
+			return Ok(());
+		};
+		drop(c.old);
+		let part = self.temp(&e);
+		let mut flushed = e.size >= FLUSH_FILE;
+		if let Some(t) = time {
+			// Some file systems cannot; the copy is whole all the same.
+			let _ = file.set_modified(t);
+		}
+		let spot = update.then(|| self.spot(&parent, &plain, &e));
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let mode = |m: &Metadata| m.permissions().mode() & 0o777;
+			// Who may use it stays as it was.
+			let old = match &spot {
+				Some(Spot::File(_, m)) => Some(mode(m)),
+				_ => None,
+			};
+			if let Ok(new) = file.metadata().map(|m| mode(&m)) {
+				let mode = old.unwrap_or(new);
+				// Whoever may read it may run it, as `chmod +x` does.
+				let run = if e.exec { (mode & 0o444) >> 2 } else { 0 };
+				if mode | run != new {
+					let _ = file.set_permissions(std::fs::Permissions::from_mode(mode | run));
+				}
+			}
+		}
+		if let Some(spot) = spot {
+			let (here, old) = match spot {
+				Spot::Free(h) => (h, None),
+				Spot::File(h, m) => (h, Some(m)),
+				Spot::Dir(_) | Spot::Blocked => return Err(IN_THE_WAY),
+			};
+			if !self.may(&here) {
+				return Err(Fail::Leave(Reason::Refused, None));
+			}
+			let path = self.at(&here);
+			if let Some(m) = old {
+				if m.permissions().readonly() {
+					return Err(Fail::Leave(Reason::DiskError, Some(Obstacle::ReadOnly)));
+				}
+				// After a power cut there must be the old file or the new one.
+				flushed = true;
+			}
+			if flushed {
+				file.sync_data().map_err(|e| disk(&e))?;
+			}
+			drop(file);
+			if let Some(f) = &self.config.before_replace {
+				f(&path).map_err(|e| at_one_place(&e))?;
+			}
+			std::fs::rename(&part, &path).map_err(|e| at_one_place(&e))?;
+			self.names.add(&path);
+			self.note(&e, &parent, &plain, &path, flushed)?;
+			report.status.files += 1;
+			return Ok(());
+		}
+		if flushed {
+			file.sync_data().map_err(|e| disk(&e))?;
+		}
+		drop(file);
 		// The source changed after this transfer had saved it once: replace our own copy.
 		let ours = self
 			.journal
@@ -578,15 +1280,9 @@ impl Saver {
 				let here = free_name(&self.root, &parent, &plain, false, &mut self.numbers, |p| {
 					std::fs::rename(&part, p)
 				})?;
-				let expected = if parent.is_empty() {
-					plain
-				} else {
-					format!("{parent}/{plain}")
-				};
-				self.journal
-					.add_file(&e, (here != expected).then_some(&here[..]), flushed)
-					.map_err(|e| disk(&e))?;
-				self.at(&here)
+				let here = self.at(&here);
+				self.note(&e, &parent, &plain, &here, flushed)?;
+				here
 			}
 		};
 		if names.len() == 1 {
@@ -594,6 +1290,28 @@ impl Saver {
 		}
 		report.status.files += 1;
 		Ok(())
+	}
+
+	/// Write down that a file is here, and where, if not under its plain name.
+	fn note(
+		&mut self,
+		e: &Entry,
+		parent: &str,
+		plain: &str,
+		path: &Path,
+		flushed: bool,
+	) -> Result<(), Reason> {
+		let last = path.file_name().map(|n| n.to_string_lossy());
+		let last = last.filter(|n| n != plain).map(|n| {
+			if parent.is_empty() {
+				n.to_string()
+			} else {
+				format!("{parent}/{n}")
+			}
+		});
+		self.journal
+			.add_file(e, last.as_deref(), flushed)
+			.map_err(|e| disk(&e))
 	}
 
 	/// Whatever ends the work: the partial file is as good as its journal says.
@@ -614,6 +1332,16 @@ mod tests {
 		id: &str,
 		recs: Vec<Record>,
 		change: impl FnOnce(&mut Config),
+	) -> (End, Vec<Control>, super::super::Status) {
+		feed_as(dir, id, recs, change, |_| {})
+	}
+
+	fn feed_as(
+		dir: &Path,
+		id: &str,
+		recs: Vec<Record>,
+		change: impl FnOnce(&mut Config),
+		offer: impl FnOnce(&mut Incoming),
 	) -> (End, Vec<Control>, super::super::Status) {
 		let mut config = Config::new(dir.join("state"));
 		let target = dir.join("target");
@@ -636,14 +1364,20 @@ mod tests {
 			stop: Arc::new(Stop::default()),
 			records: Default::default(),
 		};
-		let inc = Incoming {
+		let mut inc = Incoming {
 			peer: "aa".into(),
 			id: id.into(),
 			name: "x".into(),
 			dest: String::new(),
 			folder: true,
 			into: None,
+			wanted: None,
+			existing: None,
+			modern: false,
+			folders: Vec::new(),
+			now: 0,
 		};
+		offer(&mut inc);
 		let end = run(port, inc, config);
 		let mut got = Vec::new();
 		while let Ok(b) = answers.try_recv() {
@@ -657,6 +1391,15 @@ mod tests {
 		}
 		let s = last.lock().unwrap().take().unwrap();
 		(end, got, s)
+	}
+
+	const END: Control = Control::End {
+		ok: true,
+		differs: false,
+	};
+
+	fn begin(from: u64) -> Control {
+		Control::Begin { from, compare: 0 }
 	}
 
 	fn c(c: Control) -> Record {
@@ -674,7 +1417,7 @@ mod tests {
 			mtime,
 			..Entry::default()
 		};
-		let mut v = vec![c(Control::Entry(e)), c(Control::Begin { from: 0 })];
+		let mut v = vec![c(Control::Entry(e)), c(begin(0))];
 		for b in data.chunks(BLOCK as usize) {
 			v.extend(
 				b.chunks(super::super::wire::PIECE)
@@ -682,7 +1425,7 @@ mod tests {
 			);
 			v.push(Record::Check(Sha256::digest(b).into()));
 		}
-		v.push(c(Control::End { ok: true }));
+		v.push(c(END));
 		v
 	}
 
@@ -800,6 +1543,40 @@ mod tests {
 		assert_eq!(data, [b"1", b"2", b"3", b"4"]);
 	}
 
+	/// The same in an update, again and again: `Data/x` and `data/x` are both there, once. Run it
+	/// with `TMPDIR` on a case-insensitive disk too.
+	#[test]
+	fn colliding_names_survive_updates() {
+		let d = test_dir("rx-collide-up");
+		let t = d.join("target");
+		std::fs::create_dir_all(t.join("Game")).unwrap();
+		for round in 0..3 {
+			let mut r = vec![folder("Game"), folder("Game/Data"), folder("Game/data")];
+			for (p, data) in [("Game/Data/x", b"1"), ("Game/data/x", b"2")] {
+				let f = file(p, data);
+				// Wanted only the first time.
+				let n = if round == 0 { f.len() } else { 1 };
+				r.extend(f.into_iter().take(n));
+			}
+			r.push(done());
+			let (end, _, s) = feed_as(
+				&d,
+				&store::new_id(),
+				r,
+				|c| c.overwrite = Some(Arc::new(|_| true)),
+				|i| {
+					(i.existing, i.modern) = (Some(Existing::Update), true);
+					i.folders = vec!["Game".into()];
+				},
+			);
+			assert_eq!((end, s.files), (End::Done, 2), "round {round}: {s:?}");
+			let files = all_files(&t).into_iter().filter(|f| !f.ends_with('/'));
+			let mut data: Vec<_> = files.map(|f| std::fs::read(t.join(f)).unwrap()).collect();
+			data.sort();
+			assert_eq!(data, [b"1", b"2"], "round {round}");
+		}
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn links_planted_in_the_target_are_not_followed() {
@@ -864,7 +1641,7 @@ mod tests {
 		};
 		// Only at the start or where the receiver said.
 		let mut r = head();
-		r.push(c(Control::Begin { from: BLOCK }));
+		r.push(c(begin(BLOCK)));
 		let (end, got, _) = feed(&d, &store::new_id(), r, |_| {});
 		assert_eq!(end, End::Stopped(Reason::Protocol));
 		assert!(
@@ -873,19 +1650,28 @@ mod tests {
 		);
 
 		let mut r = head();
-		r.push(c(Control::Begin { from: 2 * BLOCK }));
+		r.push(c(begin(2 * BLOCK)));
 		// 64 pieces and a checksum per block.
 		r.extend(file("g/big", &big).into_iter().skip(2 + 2 * 65));
 		r.push(done());
 		let (end, got, s) = feed(&d, &id, r, |_| {});
 		assert_eq!(end, End::Done);
-		assert_eq!(got[1], Control::Skip { problem: None });
+		assert_eq!(
+			got[1],
+			Control::Skip {
+				problem: None,
+				obstacle: None
+			}
+		);
 		let sum = store::hex(&Sha256::digest(&big[BLOCK as usize..2 * BLOCK as usize]));
 		assert_eq!(
 			got[2],
 			Control::Want {
 				from: 2 * BLOCK,
-				tail: sum
+				tail: sum,
+				old: 0,
+				sum: String::new(),
+				check: None,
 			}
 		);
 		assert_eq!((s.files, s.bytes), (2, big.len() as u64 + 5));
@@ -938,33 +1724,22 @@ mod tests {
 				..Entry::default()
 			}))
 		};
-		let b = c(Control::Begin { from: 0 });
+		let b = c(begin(0));
 		for (what, recs) in [
 			(
 				"more data than announced",
 				vec![e(1), b.clone(), Record::Data(vec![0; 2])],
 			),
 			("data for nothing", vec![Record::Data(vec![0; 2])]),
-			(
-				"less data than announced",
-				vec![e(9), b.clone(), c(Control::End { ok: true })],
-			),
-			(
-				"a start never offered",
-				vec![e(9), c(Control::Begin { from: 5 })],
-			),
+			("less data than announced", vec![e(9), b.clone(), c(END)]),
+			("a start never offered", vec![e(9), c(begin(5))]),
 			("an absurd size", vec![e(u64::MAX)]),
 			(
 				"no checksum",
-				vec![
-					e(1),
-					b.clone(),
-					Record::Data(vec![0]),
-					c(Control::End { ok: true }),
-				],
+				vec![e(1), b.clone(), Record::Data(vec![0]), c(END)],
 			),
 			("done too early", vec![e(1), done()]),
-			("receiver talk", vec![c(Control::Accept {})]),
+			("receiver talk", vec![c(Control::Accept { update: false })]),
 		] {
 			let d = test_dir("rx-sizes");
 			assert_eq!(

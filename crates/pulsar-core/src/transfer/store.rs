@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::wire::{Entry, BLOCK};
+use super::work::Asked;
+use super::{Existing, Question};
 
 /// Finished incoming transfers are remembered this long: the sender may not have heard.
 const ENDED_KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -84,6 +86,12 @@ pub struct Job {
 	/// Given up; the peer has not been told yet.
 	#[serde(default)]
 	pub dropped: bool,
+	/// What to do about a folder that exists at the target.
+	#[serde(default)]
+	pub existing: Existing,
+	/// It waits for an answer about these folders.
+	#[serde(default)]
+	pub asked: Vec<String>,
 	pub at: u64,
 }
 
@@ -96,6 +104,8 @@ impl Job {
 			what,
 			paused: false,
 			dropped: false,
+			existing: Existing::default(),
+			asked: Vec::new(),
 			at: now(),
 		}
 	}
@@ -184,6 +194,9 @@ pub struct Head {
 	pub name: String,
 	/// The target folder.
 	pub root: PathBuf,
+	/// These folders exist there and are updated (names as sent). Anything else gets a free name.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub update: Vec<String>,
 }
 
 /// The identity of a file as offered: another size or time is another file.
@@ -395,6 +408,12 @@ impl Record {
 		self.line(&Line::Block(upto, self.part.tail.clone()))
 	}
 
+	/// The partial file is no good.
+	pub fn drop_part(&mut self) -> std::io::Result<()> {
+		self.part = Part::default();
+		self.line(&Line::Part(0))
+	}
+
 	pub fn synced(&mut self) -> std::io::Result<()> {
 		self.line(&Line::Synced)
 	}
@@ -510,6 +529,30 @@ pub fn stored(state_dir: &Path) -> Vec<Stored> {
 	out
 }
 
+/// What a transfer in a [`Config::state_dir`](super::Config::state_dir) waits to be told, for an app
+/// that wants to ask without a connection. (With one, see [`Status::question`](super::Status::question).)
+pub fn question(state_dir: &Path, id: &str) -> Option<Question> {
+	let j = Job::load(state_dir, id).filter(|j| !j.dropped && !j.asked.is_empty())?;
+	Some(Question {
+		folders: j.asked,
+		answer_here: true,
+	})
+}
+
+/// Answer [`question`] without a connection: the transfer goes on that way when the devices are
+/// connected next. `false`: it does not wait for an answer. With a connection call
+/// [`Transfers::answer`](super::Transfers::answer).
+pub fn answer(state_dir: &Path, id: &str, existing: Existing) -> bool {
+	let Some(mut j) = Job::load(state_dir, id).filter(|j| !j.dropped && !j.asked.is_empty()) else {
+		return false;
+	};
+	(j.existing, j.paused) = (existing, false);
+	j.asked.clear();
+	j.save(state_dir);
+	Asked::take(&j.peer, id);
+	true
+}
+
 fn delete_log(log: &Path) {
 	if let Some((h, _)) = head_of(log) {
 		let part = part_path(&h.root, &key(&h.peer, &h.id));
@@ -524,8 +567,10 @@ fn delete_log(log: &Path) {
 pub fn discard(state_dir: &Path, peer: &str, id: &str) {
 	if let Some(mut j) = Job::load(state_dir, id).filter(|j| j.peer == peer) {
 		j.dropped = true;
+		j.asked.clear();
 		j.save(state_dir);
 	}
+	Asked::take(peer, id);
 	delete_log(&log_path(state_dir, &key(peer, id)));
 }
 
@@ -533,6 +578,7 @@ pub fn discard(state_dir: &Path, peer: &str, id: &str) {
 /// sessions.
 pub fn forget_peer(state_dir: &Path, pubkey: &[u8; 32]) {
 	let peer = hex(pubkey);
+	Asked::forget(&peer);
 	for j in Job::all(state_dir, Some(&peer)) {
 		Job::remove(state_dir, &j.id);
 	}
@@ -590,6 +636,7 @@ mod tests {
 			id: new_id(),
 			name: "Game".into(),
 			root: root.into(),
+			update: Vec::new(),
 		}
 	}
 
