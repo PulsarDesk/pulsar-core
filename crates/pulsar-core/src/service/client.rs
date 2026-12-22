@@ -187,6 +187,8 @@ pub async fn request_launch(session: &mut Session, id: &str) -> Result<(), ConnE
 /// [`Session::recv`] repeats it until the host's `Ok` or its first video / audio packet arrives
 /// (never after: a copy could restart a capture that is still starting). A re-request during a
 /// running stream therefore counts as answered by that stream, and is in effect sent once.
+/// Call [`query_stream_caps`] first: after a password check that needed copies, or a probe the
+/// host answered late, one more `Ok` is on its way, and would pass for the one to this request.
 pub async fn request_stream(session: &mut Session, req: &StreamReq) -> Result<(), ConnError> {
 	let msg = enc(&Msg::StartStream(req.clone()));
 	session.resend.until_stream(msg.clone());

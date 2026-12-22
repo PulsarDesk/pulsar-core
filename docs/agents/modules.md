@@ -49,6 +49,9 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   only while the caller reads. `StartStream` stops at the host's `Ok` or the first media packet:
   a second one restarts a Wayland host whose portal dialog is still open. The same password sent
   again before its verdict is a copy, not a new guess.
+  A copy can arrive during the next attempt: both ends therefore ignore a message they already
+  took (offer, reply, confirmation). After a slow registration `Connect` is repeated at once when
+  a late `Registered` brings a new token.
   `connection/path.rs` (2026-11-09, Auto mode): **path watchdog** — a relay-rendezvous session
   on Direct whose direct path is silent 3 s while the relay answers a probe falls back to the
   relay without dropping (`live_transport()` → Relay; `transport()` stays the connect-time

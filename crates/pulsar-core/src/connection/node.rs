@@ -680,14 +680,26 @@ impl Node {
 		// session record, and the target answers a known session with the same `Accept`.
 		let deadline = tokio::time::Instant::now() + RENDEZVOUS_TIMEOUT;
 		let mut again = Backoff::new(RELAY_RETRY, RENDEZVOUS_TIMEOUT);
+		let mut sent = token;
 		let rv = loop {
-			let rv = timeout_at(again.due().unwrap_or(deadline), pf.notified()).await;
-			if rv.is_ok() || again.due().is_none() {
-				break rv;
+			let renewed = tokio::select! {
+				biased;
+				rv = timeout_at(again.due().unwrap_or(deadline), pf.notified()) => {
+					if rv.is_ok() || again.due().is_none() {
+						break rv;
+					}
+					again.sent();
+					false
+				}
+				_ = self.registered.notified() => true,
+			};
+			// A late copy of our `Register` makes the relay renew the token, and it refuses the
+			// one we sent until then: ask again as soon as the new one is here.
+			let token = self.inner.lock().await.token.unwrap_or(sent);
+			if renewed && token == sent {
+				continue;
 			}
-			again.sent();
-			// The token may have been renewed meanwhile.
-			let token = self.inner.lock().await.token.unwrap_or(token);
+			sent = token;
 			let _ = self.sock.send_to(&request(token), self.relay).await;
 		};
 		// The waiter is only needed during rendezvous — remove it on every path so the

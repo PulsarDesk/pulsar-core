@@ -53,19 +53,19 @@ pub struct Offer {
 	fixed: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReplySlot {
 	slot: u8,
 	msg: Vec<u8>,
 	mac: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Reply {
 	slots: Vec<ReplySlot>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Confirm {
 	slot: Option<u8>,
 	mac: Vec<u8>,
@@ -158,9 +158,12 @@ fn client_confirm(mut p: ClientPending, reply: Reply, binding: &[u8; 32]) -> Con
 				.to_vec(),
 		};
 	}
+	// Nothing to prove. The field carries our (public) offer instead, which no host looks at
+	// without a slot: it makes this confirmation differ from the one of the next wrong password,
+	// so a host can tell a late copy (`host_verify`).
 	Confirm {
 		slot: None,
-		mac: Vec::new(),
+		mac: p.otp_msg,
 	}
 }
 
@@ -233,9 +236,15 @@ pub(crate) async fn client_on_reply(session: &mut Session, reply: Reply) -> Resu
 	let Some(binding) = session.channel_binding().await else {
 		return Err(ConnError::SessionClosed);
 	};
+	// A host repeats its reply when it gets a copy of the offer. A late one belongs to the last
+	// attempt: taken for the answer to this one, it would fail the right password.
+	if session.resend.last_reply.as_ref() == Some(&reply) {
+		return Ok(());
+	}
 	let Some(p) = session.pake_client.take() else {
 		return Ok(());
 	};
+	session.resend.last_reply = Some(reply.clone());
 	let confirm = enc(&Msg::AuthPakeConfirm(client_confirm(p, reply, &binding)));
 	// Until the verdict, repeat the confirmation. The empty probe behind it covers a lost verdict:
 	// a host that has decided ignores the confirmation and answers the probe with its verdict.
@@ -257,7 +266,7 @@ pub(crate) async fn host_verify(
 	let Some(binding) = session.channel_binding().await else {
 		return Credential::None;
 	};
-	session.resend.last_offer = Some(offer.clone());
+	session.resend.checking(offer.clone());
 	let (reply, keys) = host_reply(offer, otp, fixed, &binding);
 	let reply = enc(&Msg::AuthPakeReply(reply));
 	if session.send(&reply).await.is_err() {
@@ -266,10 +275,14 @@ pub(crate) async fn host_verify(
 	let wait = async {
 		for _ in 0..MAX_WAIT_MSGS {
 			match session.recv().await.as_deref().and_then(dec) {
+				// A late copy of an earlier attempt's confirmation says nothing about this one.
+				// (One without a MAC, from an older client, can't be told apart.)
+				Some(Msg::AuthPakeConfirm(c))
+					if !c.mac.is_empty() && session.resend.last_confirm.as_ref() == Some(&c) => {}
 				Some(Msg::AuthPakeConfirm(c)) => return Some(c),
 				// A copy of the offer: our reply was lost. The same reply again gives nothing
 				// away; a new one would not fit the client's state.
-				Some(Msg::AuthPake(o)) if session.resend.last_offer.as_ref() == Some(&o) => {
+				Some(Msg::AuthPake(o)) if session.resend.is_current_offer(&o) => {
 					let _ = session.send(&reply).await;
 				}
 				Some(_) => continue, // keepalive etc.
@@ -279,7 +292,11 @@ pub(crate) async fn host_verify(
 		None
 	};
 	match timeout(CONFIRM_TIMEOUT, wait).await {
-		Ok(Some(c)) => host_check(&keys, &c, &binding),
+		Ok(Some(c)) => {
+			let cred = host_check(&keys, &c, &binding);
+			session.resend.last_confirm = Some(c);
+			cred
+		}
 		_ => Credential::None,
 	}
 }

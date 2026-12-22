@@ -187,8 +187,8 @@ pub async fn recv_client_auth(session: &mut Session) -> ClientAuth {
 		// this the host's Allow / Deny prompt would stay open until its timeout.
 		Some(Msg::Bye) => ClientAuth::Gone,
 		Some(m) => match as_attempt(m) {
-			// A copy of the offer just checked is not another guess.
-			Some(AuthAttempt::Pake(o)) if session.resend.last_offer.as_ref() == Some(&o) => {
+			// A copy of an offer already checked is not another guess.
+			Some(AuthAttempt::Pake(o)) if session.resend.is_known_offer(&o) => {
 				ClientAuth::Keepalive
 			}
 			Some(a) => ClientAuth::Attempt(a),

@@ -4,8 +4,10 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use pulsar_core::service::{authenticate, request_launch, request_stream, AuthOutcome};
-use pulsar_core::NetworkMode;
+use pulsar_core::service::{
+	authenticate, recv_host_auth, request_launch, request_stream, send_auth, AuthOutcome, HostAuth,
+};
+use pulsar_core::{Identity, NetworkMode};
 use tokio::time::{timeout, Instant};
 
 use crate::client::{stream_request, Play};
@@ -95,6 +97,103 @@ async fn an_overtaken_offer_is_not_another_guess() {
 	assert_eq!(host.log.wrong_guesses.load(Relaxed), 1);
 }
 
+/// A copy of the first offer comes in after the second password was judged too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_copy_of_an_earlier_offer_is_not_another_guess() {
+	let p = Pair::new(76, NetworkMode::RelayOnly).await;
+	let host = p.host(Policy::password("sezam"));
+	let mut s = p.connect().await.unwrap();
+	// As above, but the copy takes 3 s.
+	p.world.set(p.h, End::Relay, Link::delay_ms(1000));
+	let slow_copy = async {
+		tokio::time::sleep(Duration::from_millis(400)).await;
+		p.world.set(p.c, End::Relay, Link::delay_ms(3000));
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		p.impair(Link::default());
+		p.world.set(p.c, End::Relay, Link::default());
+	};
+	let (r, ()) = tokio::join!(timeout(SOON, authenticate(&mut s, "yanlis")), slow_copy);
+	assert_eq!(r.expect("a verdict").unwrap(), AuthOutcome::NeedPassword);
+	let r = timeout(SOON, authenticate(&mut s, "yanlis2")).await;
+	assert_eq!(r.expect("a verdict").unwrap(), AuthOutcome::NeedPassword);
+	secs(4).await;
+	let r = timeout(Duration::from_secs(4), authenticate(&mut s, "sezam")).await;
+	assert_eq!(r.expect("a verdict").unwrap(), AuthOutcome::Accepted);
+	assert_eq!(host.log.wrong_guesses.load(Relaxed), 2);
+}
+
+/// A copy of the wrong password's confirmation comes in while the right one is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_copy_of_a_confirmation_does_not_fail_the_next_password() {
+	let p = Pair::new(77, NetworkMode::RelayOnly).await;
+	let host = p.host(Policy::password("sezam"));
+	let mut s = p.connect().await.unwrap();
+	// Reply after 1 s, verdict after 2 s; the confirmation's copy leaves at 1.8 s and takes 3 s.
+	p.world.set(p.h, End::Relay, Link::delay_ms(1000));
+	let slow_copy = async {
+		tokio::time::sleep(Duration::from_millis(1400)).await;
+		p.world.set(p.c, End::Relay, Link::delay_ms(3000));
+		tokio::time::sleep(Duration::from_millis(550)).await;
+		p.world.set(p.c, End::Relay, Link::default());
+	};
+	let (r, ()) = tokio::join!(timeout(SOON, authenticate(&mut s, "yanlis")), slow_copy);
+	assert_eq!(r.expect("a verdict").unwrap(), AuthOutcome::NeedPassword);
+	// The host is still waiting for the second confirmation when the copy arrives.
+	p.world.set(p.h, End::Relay, Link::delay_ms(4000));
+	let r = timeout(SOON, authenticate(&mut s, "sezam")).await;
+	assert_eq!(r.expect("a verdict").unwrap(), AuthOutcome::Accepted);
+	assert_eq!(host.log.wrong_guesses.load(Relaxed), 1);
+}
+
+/// The host repeats its reply for a copy of the offer. That second reply comes in after the
+/// verdict, while the next password is on its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_copy_of_a_reply_does_not_fail_the_next_password() {
+	let p = Pair::new(82, NetworkMode::RelayOnly).await;
+	let host = p.host(Policy::password("sezam"));
+	let mut s = p.connect().await.unwrap();
+	// The first reply takes 1 s; the one to the copy (sent at 0.8 s) takes 3 s.
+	p.world.set(p.h, End::Relay, Link::delay_ms(1000));
+	let slow_copy = async {
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		p.world.set(p.h, End::Relay, Link::delay_ms(3000));
+		tokio::time::sleep(Duration::from_millis(450)).await;
+		p.world.set(p.h, End::Relay, Link::default());
+	};
+	let (r, ()) = tokio::join!(timeout(SOON, authenticate(&mut s, "yanlis")), slow_copy);
+	assert_eq!(r.expect("a verdict").unwrap(), AuthOutcome::NeedPassword);
+	// The next reply is slower than the late copy.
+	p.world.set(p.h, End::Relay, Link::delay_ms(4000));
+	let r = timeout(SOON, authenticate(&mut s, "sezam")).await;
+	assert_eq!(r.expect("a verdict").unwrap(), AuthOutcome::Accepted);
+	assert_eq!(host.log.wrong_guesses.load(Relaxed), 1);
+}
+
+/// The apps probe while the prompt is open. The answer to a probe sent just before the password
+/// is not the refusal of that password, and must not end its copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_to_an_earlier_probe_does_not_end_the_password_check() {
+	let p = Pair::new(78, NetworkMode::RelayOnly).await;
+	let host = p.host(Policy::password("sezam"));
+	let mut s = p.connect().await.unwrap();
+	p.impair(Link::delay_ms(150));
+	send_auth(&mut s, "").await.unwrap();
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	p.world.script(p.c, End::Relay, [true]);
+	send_auth(&mut s, "sezam").await.unwrap();
+	let verdict = async {
+		loop {
+			match recv_host_auth(&mut s).await {
+				HostAuth::Other => {}
+				v => return v,
+			}
+		}
+	};
+	let r = timeout(Duration::from_secs(8), verdict).await;
+	assert!(matches!(r, Ok(HostAuth::Ok)), "no `Ok` as the first verdict");
+	assert_eq!(host.log.wrong_guesses.load(Relaxed), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_request_acts_once() {
 	let p = Pair::new(72, NetworkMode::RelayOnly).await;
@@ -145,6 +244,24 @@ async fn any_lost_rendezvous_message_is_made_up_for() {
 			AuthOutcome::Accepted
 		);
 		assert_eq!(host.accepted(), i as u32 + 1);
+	}
+}
+
+/// On a slow link copies of `Register` are still on their way when the first answer is in. Each
+/// makes the relay renew the token, so a connect right after it starts with a stale one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connect_right_after_a_slow_registration_works() {
+	let p = Pair::new(79, NetworkMode::RelayOnly).await;
+	let _host = p.host(Policy::unattended());
+	for _ in 0..3 {
+		let (node, end) = p
+			.world
+			.unregistered(NetworkMode::RelayOnly, Identity::generate())
+			.await;
+		p.world.set_both(end, End::Relay, Link::delay_ms(500));
+		node.register().await.expect("register");
+		let r = node.connect(p.id).await;
+		assert!(r.is_ok(), "{:?}", r.err());
 	}
 }
 

@@ -2007,8 +2007,9 @@ impl Controller {
 		if let Some(mut st) = self.stall {
 			// The RTT is back, but is the link? Not while it loses a lot and delivers well under the
 			// rate we would go back to (a drained backlog delivers more). Unmeasured: can't tell.
+			// Loss known not to follow the rate (random) says nothing about the capacity.
 			let short = self.goodput.is_some_and(|g| g * (1.0 + self.fec_overhead) < st.resume as f32 * GOODPUT_BETA);
-			if !(standing || blackout) && severe && short && self.can_cut() {
+			if !(standing || blackout) && severe && short && self.can_cut() && !self.random_loss() {
 				// The RTT fell from far to its base inside this window: its loss is the stall's.
 				let first = s.rtt_ms.iter().copied().find(|&x| x > 0.0).unwrap_or(0.0);
 				let tail = self.rtt_far(first) && self.rtt_last - self.rtt_base < RTT_OK_MS;
@@ -3911,6 +3912,24 @@ mod tests {
 			let d = c.tick(&mwin(pkts(&c), 0, 45.0));
 			assert!(c.target_kbps() < 7_000, "{} {d:?}", c.target_kbps());
 		}
+	}
+
+	/// A link known for random loss (it does not follow the rate) stalls: the same loss after the
+	/// stall is not a capacity drop.
+	#[test]
+	fn a_stall_on_a_link_with_random_loss_keeps_the_rate() {
+		let mut c = running_at_10mbit();
+		let ceiling = c.ceiling();
+		c.loss_hist = std::iter::repeat_n((10_000.0, 0.3, 10_000), LOSS_HIST).collect();
+		c.random_until = c.windows + RANDOM_HOLD_WINDOWS;
+		let (n, lost) = (pkts(&c), pkts(&c) * 3 / 10);
+		c.tick(&stall_win());
+		assert!(c.stalled());
+		for _ in 0..4 {
+			let d = c.tick(&mwin(n - lost, lost, 45.0));
+			assert_eq!((c.target_kbps(), c.ceiling()), (10_000, ceiling), "{d:?}");
+		}
+		assert!(!c.stalled());
 	}
 
 	/// A rate that was never proven (a startup / probe overshoot) is not excused as a stall: the

@@ -13,6 +13,8 @@ const MAX_GAP: Duration = Duration::from_millis(3200);
 /// after it would start a second password check. The copies must also stay well under the 16
 /// messages that wait reads.
 const LIMIT: Duration = Duration::from_secs(15);
+/// Password offers a host remembers per session; the apps lock a peer out before that many.
+const MAX_OFFERS: usize = 16;
 
 /// When to send again: `first` after the start, then after twice the last gap, never past `limit`.
 pub(super) struct Backoff {
@@ -72,8 +74,13 @@ pub(crate) struct Resend {
 	pending: Option<Pending>,
 	/// Client: see [`Attempt`]. Kept after the last copy, until the verdict.
 	pub(crate) attempt: Option<Attempt>,
-	/// Host: the last password offer checked, to know a copy of it.
-	pub(crate) last_offer: Option<crate::service::pake::Offer>,
+	/// Client: the last PAKE reply answered, to know a copy of it.
+	pub(crate) last_reply: Option<crate::service::pake::Reply>,
+	/// Host: the password offers checked, the current one last, to know a copy of any of them
+	/// (see [`Resend::checking`]).
+	offers: Vec<crate::service::pake::Offer>,
+	/// Host: the last password confirmation taken, to know a copy of it.
+	pub(crate) last_confirm: Option<crate::service::pake::Confirm>,
 	/// Empty access probes sent as copies, each good for one more `NeedPassword` than the caller
 	/// asked for (see [`Resend::is_extra_ask`]).
 	extra_probes: u32,
@@ -121,15 +128,34 @@ impl Resend {
 		msgs
 	}
 
-	/// Whether a `NeedPassword` only answers one of our copies, and must not reach the caller:
-	/// it would read it as the refusal of a password it sent since. `offered` = a password offer
-	/// is out and the host has not replied to it, so it cannot have refused it yet.
+	/// Whether a `NeedPassword` must not reach the caller: it answers one of our copies, or a
+	/// probe sent before the password. The caller would read it as the refusal of that password,
+	/// and it would end the copies. `offered` = a password offer is out and the host has not
+	/// replied to it, so it cannot have refused it yet.
 	pub(crate) fn is_extra_ask(&mut self, offered: bool) -> bool {
-		let extra = self.extra_probes > 0 && (offered || self.pending.is_none());
+		let extra = offered || (self.extra_probes > 0 && self.pending.is_none());
 		if extra {
-			self.extra_probes -= 1;
+			self.extra_probes = self.extra_probes.saturating_sub(1);
 		}
 		extra
+	}
+
+	/// Host: `offer` is checked now.
+	pub(crate) fn checking(&mut self, offer: crate::service::pake::Offer) {
+		if self.offers.len() == MAX_OFFERS {
+			self.offers.remove(0);
+		}
+		self.offers.push(offer);
+	}
+
+	/// Host: whether `offer` is a copy of the one being checked.
+	pub(crate) fn is_current_offer(&self, offer: &crate::service::pake::Offer) -> bool {
+		self.offers.last() == Some(offer)
+	}
+
+	/// Host: whether `offer` is a copy of one already checked, however late it comes.
+	pub(crate) fn is_known_offer(&self, offer: &crate::service::pake::Offer) -> bool {
+		self.offers.contains(offer)
 	}
 
 	pub(super) fn due(&self) -> Option<Instant> {
@@ -224,6 +250,10 @@ mod tests {
 		r.stop();
 		assert!(r.is_extra_ask(false));
 		assert!(!r.is_extra_ask(false));
+		// The host has not replied to the offer: this answers a probe sent before it.
+		r.until_verdict(vec![vec![1]]);
+		assert!(r.is_extra_ask(true));
+		assert!(r.due().is_some());
 		// A refusal is never held back: the host replied to the offer before.
 		r.until_verdict(vec![crate::service::PROBE_BYTES.to_vec()]);
 		r.take_due();
