@@ -398,6 +398,14 @@ impl Reader<'_> {
 				break;
 			}
 		}
+		// The count of a small copy may come after it, and a finished one should have its totals.
+		for _ in 0..100 {
+			self.totals()?;
+			if self.told_total.1 {
+				break;
+			}
+			self.answers(Duration::from_millis(5))?;
+		}
 		self.report.status.current.clear();
 		self.report.status.links = self.walk.links;
 		self.port.control(Control::Finish {
