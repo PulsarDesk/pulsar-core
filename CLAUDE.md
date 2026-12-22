@@ -33,6 +33,8 @@ This file is the **index**. Read the topic file before working in its area:
 ```bash
 cargo test    # e2e (relay + 2 nodes), streaming, auth races, side channels,
               # disconnect, input service, adaptive scenarios, … (tests/ has 10 files)
+cargo test --test session_e2e   # Linux: relay + host + client over an impaired userspace network
+cargo test --test session_e2e -- --ignored   # reproductions of known issues (they fail until fixed)
 ```
 
 Keep it green — it runs a real relay + two nodes, so it is the regression net for every

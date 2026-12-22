@@ -1,0 +1,53 @@
+name: Session e2e
+
+# A real relay, host and client in one process over a userspace network with loss, delay,
+# reordering, a bottleneck, dead paths and NAT rebinds (crates/pulsar-core/tests/session_e2e).
+# Synthetic media only: no GPU, display, audio device, root or outside network.
+#
+# ci.yml's `cargo test` runs the same suite once on its Linux runners. This job repeats it to
+# show flakes, and runs the reproductions of known issues without failing on them.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  session:
+    name: Session e2e · linux-x64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux deps
+        run: |
+          sudo apt-get update
+          # See ci.yml: the image's libunwind-14-dev conflicts with GStreamer's libunwind-dev.
+          sudo apt-get remove -y libunwind-14-dev || true
+          sudo apt-get install -y libudev-dev build-essential libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e
+      - name: Build
+        run: cargo test --locked -p pulsar-core --test session_e2e --no-run
+      - name: Run three times
+        run: |
+          for i in 1 2 3; do
+            echo "::group::run $i"
+            cargo test --locked -p pulsar-core --test session_e2e
+            echo "::endgroup::"
+          done
+      - name: Known issues (expected to fail until fixed)
+        continue-on-error: true
+        run: cargo test --locked -p pulsar-core --test session_e2e -- --ignored
