@@ -224,7 +224,7 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   `request_keyframe`, `set_short_gop`); `is_wayland()`. Build needs the GStreamer dev
   headers (`libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`).
   Colour conversion (2026-11-15, untested on hardware): `videoconvert n-threads=0` everywhere;
-  with a `vah26Xenc` fragment the in-process pipeline first tries `vapostproc` → VAMemory NV12
+  with a `va` encoder fragment (`vah26X(lp)enc`, `vaav1(lp)enc`) the in-process pipeline first tries `vapostproc` → VAMemory NV12
   (GPU, zero-copy where PipeWire negotiates DMA-BUF), verified by a frame reaching the encoder
   within 3 s, else the CPU convert (`gst::WaylandConvert`, `PULSAR_WAYLAND_CPU_CONVERT=1`).
   The GPU attempt goes first in each of the 3 start slots (a "not PLAYING" failure is usually
@@ -243,8 +243,21 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   `LD_LIBRARY_PATH`/`PATH` — else the "system" tool is, or loads, the bundled one) from such children.
   `start(.., system_gst)` forces that child (caller validated the encoder only on the
   system gst). `self_check(fragment)` = headless in-process encode test (desktop `--selftest`).
-  gst VA-API = two families, one wire id `vaapi`: `Vaapi` (gstreamer-vaapi, `vaapih264enc`)
-  and `Va` (gst-plugins-bad `va`, `vah264enc`, what gst ≥1.26 distros ship).
+  gst VA-API = two families, one wire id `vaapi`: `Va` (gst-plugins-bad `va`, `vah264enc`,
+  first since 2026-12-22) and `Vaapi` (gstreamer-vaapi, `vaapih264enc`, the only one on
+  GStreamer 1.20). Each family has several candidate elements per codec
+  (`GstEncoder::elements(codec)`, 2026-12-22, untested on hardware): Intel low-power
+  `vah26Xlpenc` / `vaav1lpenc` before the full encoder (its CBR needs HuC firmware), NVENC by
+  plugin version (`nvh26Xenc` with P4 since 1.26, `nvcudah26Xenc` on 1.24, the old preset name
+  below that). The app probes each (`GstElement::fits_version` + `probe_pipeline`) and streams
+  the first that works with `GstElement::fragment`; `encoder_fragment(_with)` = the family's
+  baseline element only, no AV1. Every CPU-convert pipeline and the probe feed the encoder
+  `gst::ENCODER_INPUT_CAPS` (NV12): keep them on that one constant.
+  AV1 (`vaav1(lp)enc`, `nvav1enc`) leaves the pipeline as bare temporal units, not RTP
+  (`gst::needs_packetizer`): `rtpav1pay` strips the OBU size fields Pulsar's clients need. The
+  app passes an `AccessUnitFn` to `start_pipeline_with_au` / `start_full_with_au`
+  (`capture/au.rs`) and packetizes itself (`pulsar_capture::RtpEgress`); such a pipeline has no
+  `gst-launch` fallback.
   `start_with(.., Source::Window { max })` = a WINDOW cast (portal offers windows only, the
   host person picks; frames scaled into `max` via `gst::wayland_pipeline_sized`).
   `start_pipeline(desc, on_encode_ms, first_frame_within)` (`capture/live.rs`, 2026-11-15,
