@@ -164,7 +164,13 @@ impl Node {
 	pub(super) async fn handle_datagram(self: &Arc<Self>, buf: &[u8], from: SocketAddr) {
 		if from == self.relay {
 			if let Ok(msg) = decode::<RelayMsg>(buf) {
+				let total = session_total(&msg, buf);
 				self.handle_relay(msg).await;
+				if let Some((session, total)) = total {
+					if let Some(s) = self.inner.lock().await.sessions.get_mut(&session) {
+						s.relay_total = total;
+					}
+				}
 			}
 		} else if let Ok(msg) = decode::<PeerMsg>(buf) {
 			self.handle_peer(msg, from).await;
@@ -284,6 +290,7 @@ impl Node {
 						measure_on_direct: false,
 						path_ms: None,
 						has_relay: true,
+						relay_total: 0,
 						stamps: super::path::LinkStamps::new(),
 						watch: Default::default(),
 						pq: Default::default(),
@@ -517,6 +524,7 @@ impl Node {
 					measure_on_direct: true,
 					path_ms: None,
 					has_relay: true,
+					relay_total: 0,
 					stamps: super::path::LinkStamps::new(),
 					watch: Default::default(),
 					pq: Default::default(),
@@ -817,6 +825,7 @@ impl Node {
 				measure_on_direct: false,
 				path_ms: None,
 				has_relay: false,
+				relay_total: 0,
 				stamps: super::path::LinkStamps::new(),
 				watch: Default::default(),
 				pq: Default::default(),
@@ -902,6 +911,7 @@ impl Node {
 					measure_on_direct: false,
 					path_ms: None,
 					has_relay: false,
+					relay_total: 0,
 					stamps: super::path::LinkStamps::new(),
 					watch: Default::default(),
 					pq: Default::default(),
@@ -995,6 +1005,8 @@ impl Node {
 				None => return,
 			}
 		};
+		// As the relay counted it: the whole encoded `PeerMsg::Data`.
+		let relayed = DATA_HEAD + ciphertext.len() as u64;
 		// Decrypt in place off-lock; `buf` is truncated to the plaintext on success. During a
 		// post-quantum upgrade a second key is live (`PqState::alt`): try it when the current
 		// one fails (the copy is made only then, so the hot path is unchanged).
@@ -1011,6 +1023,11 @@ impl Node {
 			}
 		}
 		if opened {
+			if from.is_none() {
+				stamps
+					.relay_received
+					.fetch_add(relayed, std::sync::atomic::Ordering::Relaxed);
+			}
 			// The post-quantum upgrade's own messages never reach the app.
 			if buf.first() == Some(&crate::pq::TAG_PQ) {
 				self.on_pq(session, buf).await;
@@ -1129,6 +1146,23 @@ fn punch_candidate(s: &SessionState, from: SocketAddr) -> Option<bool> {
 	}
 	let public = !is_private_v4(from) && !from.ip().is_loopback() && !from.ip().is_unspecified();
 	(!s.direct_ok && public && from.ip() == s.peer_addr.ip()).then_some(true)
+}
+
+/// What `PeerMsg::Data` adds to its payload when encoded: variant, session, seq, length.
+const DATA_HEAD: u64 = 28;
+
+/// A relay that drops a session after so many bytes says so behind its `PeerFound` and `Incoming`:
+/// 8 bytes, little endian (`SessionExt` of pulsar-proto; an older client ignores what follows a
+/// message, and an older relay sends nothing). Read here by hand, so that this crate builds with
+/// either version of pulsar-proto.
+fn session_total(msg: &RelayMsg, buf: &[u8]) -> Option<(SessionId, u64)> {
+	let session = match msg {
+		RelayMsg::PeerFound { session, .. } | RelayMsg::Incoming { session, .. } => *session,
+		_ => return None,
+	};
+	let tail = buf.get(encode(msg).len()..)?;
+	let total = u64::from_le_bytes(*tail.first_chunk()?);
+	(total > 0).then_some((session, total))
 }
 
 #[cfg(test)]
@@ -1633,12 +1667,57 @@ mod tests {
 			assert!(s.watch.fell_back_at.is_some(), "an ordinary fallback (hold-down, re-punch)");
 		}
 
+		// Counted as the relay does: whole payloads, probes too, the tunnelled ones only.
+		{
+			let whole = |seq, text: &[u8]| match relay_data(seq, peer.seal(seq, text)) {
+				RelayMsg::RelayData { payload, .. } => payload.len() as u64,
+				_ => 0,
+			};
+			let count = async || {
+				let l = sess.sender().link().await.unwrap();
+				(l.relay_sent, l.relay_received)
+			};
+			let got = whole(1, b"one") + whole(2, b"two");
+			assert_eq!(count().await, (0, got));
+			let punch = PeerMsg::PunchAck { session: SESSION, seq: super::super::path::PROBE_SEQ };
+			assert_eq!(encode(&punch).len() as u64, super::super::path::RELAY_PROBE_LEN);
+			let mut g = node.inner.lock().await;
+			(g.self_id, g.token) = (Some(DeviceId(123_456_789)), Some(Token([0; 16])));
+			drop(g);
+			// (Nothing leaves a socket on the loopback.)
+			let _ = sess.sender().send(b"three").await;
+			assert_eq!(count().await, (whole(3, b"three"), got));
+		}
+
 		// Forged relay data never moves a session (it doesn't decrypt).
 		let node2 = test_node().await;
 		let (_peer2, sess2, _t2) = live_direct_session(&node2, public).await;
 		tokio::time::sleep(Duration::from_millis(1100)).await;
 		node2.handle_relay(relay_data(3, vec![0u8; 40])).await;
 		assert_eq!(sess2.live_transport().await, Transport::Direct);
+	}
+
+	/// The relay's data limit: behind the message, absent from an older relay, harmless when broken.
+	#[test]
+	fn the_relays_data_limit_is_read_from_the_tail() {
+		let from = addr("203.0.113.7:21118");
+		let id = DeviceId(123_456_789);
+		let found = RelayMsg::PeerFound {
+			target: id, target_addr: from, session: 7, answer: vec![1; 72], rate_cap_kbps: 9,
+		};
+		let incoming = RelayMsg::Incoming { from: id, from_addr: from, session: 7, hello: vec![2] };
+		for m in [found, incoming] {
+			let with = |tail: &[u8]| [&encode(&m)[..], tail].concat();
+			let limit = 20_000_000_000u64.to_le_bytes();
+			assert_eq!(super::session_total(&m, &with(&[])), None);
+			assert_eq!(super::session_total(&m, &with(&limit)), Some((7, 20_000_000_000)));
+			assert_eq!(super::session_total(&m, &with(&[&limit[..], &[1]].concat())), Some((7, 20_000_000_000)));
+			assert_eq!(super::session_total(&m, &with(&limit[..7])), None);
+			assert_eq!(super::session_total(&m, &with(&[0; 8])), None);
+			assert!(decode::<RelayMsg>(&with(&limit)).is_ok());
+		}
+		let other = [encode(&RelayMsg::HeartbeatAck), vec![9; 8]].concat();
+		assert_eq!(super::session_total(&RelayMsg::HeartbeatAck, &other), None);
 	}
 
 	/// A responder tells a requester about a second NIC only when the requester sits on its

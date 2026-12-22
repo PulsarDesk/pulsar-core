@@ -106,6 +106,9 @@ impl Node {
 					p.sent.insert(d_seq, Instant::now());
 					p.sent.insert(r_seq, Instant::now());
 				}
+				if let Some(s) = g.sessions.get(&session) {
+					s.stamps.count_relay_probe();
+				}
 			}
 			let _ = self
 				.sock
@@ -173,9 +176,10 @@ impl Node {
 		}
 		let creds = {
 			let g = self.inner.lock().await;
-			if !g.sessions.contains_key(&session) {
+			let Some(s) = g.sessions.get(&session) else {
 				return;
-			}
+			};
+			s.stamps.count_relay_probe();
 			g.self_id.zip(g.token)
 		};
 		let Some((id, token)) = creds else { return };
@@ -199,6 +203,9 @@ impl Node {
 	pub(super) async fn relay_heard(&self, session: SessionId) {
 		if let Some(s) = self.inner.lock().await.sessions.get(&session) {
 			s.stamps.mark_relay(Instant::now());
+			s.stamps
+				.relay_received
+				.fetch_add(RELAY_PROBE_LEN, Ordering::Relaxed);
 		}
 	}
 }
@@ -266,6 +273,9 @@ const WATCH_TICK: Duration = Duration::from_millis(250);
 /// the relay-tunnelled ones through the relay) but clear of `pick_faster_path`'s.
 const WATCH_SEQ: u32 = PROBE_SEQ + 0x0010_0000;
 
+/// An encoded `PeerMsg::Punch` or `PunchAck`.
+pub(super) const RELAY_PROBE_LEN: u64 = 16;
+
 /// Per-session receive stamps: the last packet from the peer's current direct address and the
 /// last one through the relay. Microseconds since `base`, `0` = never.
 pub(super) struct LinkStamps {
@@ -274,6 +284,9 @@ pub(super) struct LinkStamps {
 	relay: AtomicU64,
 	/// Bytes of video and audio this session sent or received.
 	pub(super) media: AtomicU64,
+	/// What the relay counts of this session: bytes of `RelayData` payloads, sent and received.
+	pub(super) relay_sent: AtomicU64,
+	pub(super) relay_received: AtomicU64,
 }
 
 impl LinkStamps {
@@ -283,6 +296,8 @@ impl LinkStamps {
 			direct: AtomicU64::new(0),
 			relay: AtomicU64::new(0),
 			media: AtomicU64::new(0),
+			relay_sent: AtomicU64::new(0),
+			relay_received: AtomicU64::new(0),
 		})
 	}
 
@@ -301,6 +316,12 @@ impl LinkStamps {
 
 	pub(super) fn mark_relay(&self, at: Instant) {
 		self.relay.fetch_max(self.enc(at), Ordering::Relaxed);
+	}
+
+	/// One of our probes (`Punch` / `PunchAck`) goes through the relay.
+	pub(super) fn count_relay_probe(&self) {
+		self.relay_sent
+			.fetch_add(RELAY_PROBE_LEN, Ordering::Relaxed);
 	}
 
 	/// Count a session payload that crossed, if it belongs to a stream.
@@ -484,6 +505,7 @@ impl Node {
 					None => w.relay_keep = Some(now),
 					Some(t) if creds.is_some() && now.saturating_duration_since(t) >= RELAY_KEEPALIVE => {
 						w.relay_keep = Some(now);
+						s.stamps.count_relay_probe();
 						w.probe_n = w.probe_n.wrapping_add(1);
 						probes.push((id, s.peer_addr, None, Some(WATCH_SEQ + RELAY_BIT + n)));
 					}

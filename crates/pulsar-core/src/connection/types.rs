@@ -39,6 +39,8 @@ pub(super) struct SessionState {
 	/// A relay rendezvous set this session up, so the relay can carry it when the direct path
 	/// dies mid-session (path.rs watchdog). `false` for direct-IP sessions (no relay).
 	pub(super) has_relay: bool,
+	/// The relay drops everything of the session after so many bytes; 0 = it did not say.
+	pub(super) relay_total: u64,
 	/// Last receive per path (direct / relay), written lock-free by `deliver` (see path.rs).
 	pub(super) stamps: Arc<super::path::LinkStamps>,
 	/// The mid-session path watchdog's state (see path.rs).

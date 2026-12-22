@@ -234,6 +234,9 @@ impl SessionSender {
 			heard: s.stamps.direct().max(s.stamps.relay()),
 			media: s.stamps.media.load(std::sync::atomic::Ordering::Relaxed),
 			relayed: s.transport == Transport::Relay,
+			relay_total: s.relay_total,
+			relay_sent: s.stamps.relay_sent.load(std::sync::atomic::Ordering::Relaxed),
+			relay_received: s.stamps.relay_received.load(std::sync::atomic::Ordering::Relaxed),
 		})
 	}
 }
@@ -245,6 +248,11 @@ pub(crate) struct Link {
 	/// Bytes of video and audio that crossed so far, both directions.
 	pub media: u64,
 	pub relayed: bool,
+	/// The relay drops everything of the session after so many bytes; 0 = it did not say.
+	pub relay_total: u64,
+	/// ... and counts these: what this side sent through it, and what came in.
+	pub relay_sent: u64,
+	pub relay_received: u64,
 }
 
 /// Shared seal+route body for [`Session::send`] / [`SessionSender::send`].
@@ -254,7 +262,7 @@ pub(super) async fn send_payload(node: &Arc<Node>, id: SessionId, payload: &[u8]
 	// then runs AFTER the lock is released so a concurrent recv_loop isn't blocked
 	// behind a full encrypt — the lock hold shrinks to ~one Arc clone + a HashMap
 	// lookup. `send_seq` stays a plain counter bumped under this brief lock.
-	let (crypto, seq, transport, peer_addr, relay_creds) = {
+	let (crypto, seq, transport, peer_addr, relay_creds, stamps) = {
 		let mut g = node.inner.lock().await;
 		// Copy the relay creds out before the mutable session borrow (only the relay
 		// path needs them; the direct path leaves them unused, as before).
@@ -274,7 +282,7 @@ pub(super) async fn send_payload(node: &Arc<Node>, id: SessionId, payload: &[u8]
 				token.ok_or(ConnError::NotRegistered)?,
 			)),
 		};
-		(crypto, seq, transport, peer_addr, relay_creds)
+		(crypto, seq, transport, peer_addr, relay_creds, s.stamps.clone())
 	};
 	// Seal off-lock, then frame for the chosen transport.
 	let inner = PeerMsg::Data {
@@ -286,12 +294,15 @@ pub(super) async fn send_payload(node: &Arc<Node>, id: SessionId, payload: &[u8]
 		Transport::Direct => (encode(&inner), peer_addr),
 		Transport::Relay => {
 			let (self_id, token) = relay_creds.expect("relay_creds set on the relay path");
+			let payload = encode(&inner);
+			let bytes = payload.len() as u64;
+			stamps.relay_sent.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
 			(
 				encode(&ClientMsg::RelayData {
 					id: self_id,
 					token,
 					session: id,
-					payload: encode(&inner),
+					payload,
 				}),
 				node.relay,
 			)

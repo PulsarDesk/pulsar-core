@@ -38,6 +38,7 @@ mod session;
 mod types;
 
 pub use node::{Node, RelayCreds, RelayStats, Traffic, traffic};
+pub(crate) use session::Link;
 pub use session::{Session, SessionSender};
 pub(crate) use resend::Attempt;
 
