@@ -191,7 +191,10 @@ task has seen its end. So `pause`, `resume`, `cancel`, `answer`, or sending the 
 come while a worker ends (`Doing::Ending`, in this session or another) are kept in order
 (`Pump::later`) and done when it has let go of its files; the last word counts. An app may call them
 from `on_status` itself. A question to the peer that has no answer yet (`Get`) is taken back by
-`pause` and `cancel`. A `Get` for something we still send means that our pipe is over for the peer,
+`pause` and `cancel`, also from another window (`Pump::open` looks at the stored job when the answer
+comes). `cancel` counts from the call on (`store::give_up`): the same files sent next are a new
+transfer with a new id. Sent again, or answered, while it waits for its turn, the newer choice
+counts. A `Get` for something we still send means that our pipe is over for the peer,
 if it ever answered on it: the `Reset` that said so was slower, or lost.
 
 **The target is asked for each time.** `accept` is called whenever a transfer begins or goes on, with

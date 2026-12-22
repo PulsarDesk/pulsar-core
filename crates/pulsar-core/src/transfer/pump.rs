@@ -114,6 +114,19 @@ struct Start {
 	job: Job,
 	/// For a send. `None`: as the job says.
 	sources: Option<Vec<Source>>,
+	/// The user has just asked for it, and it is one that is stored.
+	keep: bool,
+}
+
+impl Start {
+	/// As the job says.
+	fn stored(job: Job) -> Self {
+		Self {
+			job,
+			sources: None,
+			keep: false,
+		}
+	}
 }
 
 /// The engines that run in this process. (Weak: an engine ends with its app's last handle.)
@@ -355,7 +368,7 @@ impl Transfers {
 		let dir = &self.0.config.state_dir;
 		let old = Job::all(dir, Some(&self.0.key))
 			.into_iter()
-			.find(|j| j.what == what && !j.dropped);
+			.find(|j| j.what == what && !j.dropped && !store::given_up(dir, &j.id));
 		let mut job = old
 			.filter(|_| again)
 			.unwrap_or_else(|| Job::new(self.0.key.clone(), name, what));
@@ -371,7 +384,11 @@ impl Transfers {
 		}
 		let id = job.id.clone();
 		Asked::take(&self.0.key, &id);
-		self.command(Cmd::Start(Start { job, sources }));
+		self.command(Cmd::Start(Start {
+			job,
+			sources,
+			keep: lasting,
+		}));
 		id
 	}
 
@@ -394,6 +411,8 @@ impl Transfers {
 
 	/// Give up. Files that are complete stay, the partial one is deleted.
 	pub fn cancel(&self, id: &str) {
+		// At once: the same files sent next are a new transfer.
+		store::give_up(&self.0.config.state_dir, id);
 		if let Some(old) = &*self.0.old.lock().unwrap() {
 			old.cancel(id);
 		}
@@ -733,9 +752,9 @@ impl Pump {
 	fn go_on(&mut self, mut job: Job) {
 		if job.lost(&self.config.state_dir) && !job.dropped {
 			// The app had it open in an earlier run. The number of an open file is another now.
-			self.tell(&job, State::Failed(Reason::SourceLost));
 			job.dropped = true;
 			job.save(&self.config.state_dir);
+			self.tell(&job, State::Failed(Reason::SourceLost));
 		}
 		if job.paused && job.why == Some(Reason::SourceLost) && !job.dropped {
 			// Perhaps the app can reach it by now.
@@ -743,7 +762,7 @@ impl Pump {
 			(job.paused, job.why) = (false, None);
 		}
 		if job.dropped || !job.paused {
-			self.enqueue(Start { job, sources: None });
+			self.enqueue(Start::stored(job));
 		}
 	}
 
@@ -835,6 +854,15 @@ impl Pump {
 			self.tell(&s.job, State::Waiting);
 		}
 		self.waiting.push_back(s);
+	}
+
+	/// The user has said how it is to go: that counts for one that still waits for its turn, too.
+	fn enqueue_anew(&mut self, s: Start) {
+		let same = |w: &&mut Start| w.job.id == s.job.id && !w.job.dropped;
+		match self.waiting.iter_mut().find(same) {
+			Some(w) => *w = s,
+			None => self.enqueue(s),
+		}
 	}
 
 	/// Is this transfer running?
@@ -1144,10 +1172,17 @@ impl Pump {
 			Cmd::Start(s) => {
 				if doing == Doing::Nothing {
 					// (A worker that has just ended may have noted why it stopped.)
-					set_paused(&dir, &self.key, &s.job.id, None);
+					let stored = set_paused(&dir, &self.key, &s.job.id, None);
+					if stored.is_none() && s.keep {
+						// ... or that it was complete, which took the job away.
+						s.job.save(&dir);
+						if let Some(sources) = &s.sources {
+							store::keep(&dir, &s.job.id, sources.clone());
+						}
+					}
 				}
 				self.known.insert(s.job.id.clone(), s.clone());
-				self.enqueue(s);
+				self.enqueue_anew(s);
 			}
 			Cmd::GoOn(s) => {
 				let job = Job::load(&dir, &s.job.id).filter(|j| j.peer == self.key);
@@ -1162,12 +1197,14 @@ impl Pump {
 				};
 				let asked = self.unask(&id, Reason::Paused, now);
 				let queued = self.unqueue(&id).map(|s| s.job);
+				// (This session was told last what another one may have changed since.)
+				let was = Job::load(&dir, &id).is_none_or(|j| j.why == Some(Reason::Paused));
 				let stored = set_paused(&dir, &self.key, &id, Some(Reason::Paused));
 				if stops {
 					return;
 				}
 				let why = State::Paused(Reason::Paused);
-				let told = |s: &Status| s.state == why;
+				let told = |s: &Status| was && s.state == why;
 				if self.last.lock().unwrap().get(&id).is_some_and(told) {
 					return;
 				}
@@ -1198,9 +1235,7 @@ impl Pump {
 					s.job.relayed = 0;
 					s
 				});
-				let stored = job
-					.filter(|j| !j.dropped)
-					.map(|job| Start { job, sources: None });
+				let stored = job.filter(|j| !j.dropped).map(Start::stored);
 				if let Some(s) = known.or(stored) {
 					self.enqueue(s);
 				} else if let Some(name) = store::started(&dir, &self.key, &id) {
@@ -1209,7 +1244,7 @@ impl Pump {
 						id,
 						..Job::new(self.key.clone(), name, nothing())
 					};
-					self.enqueue(Start { job, sources: None });
+					self.enqueue(Start::stored(job));
 				} else if let Some((_, path)) = self.served.iter().find(|s| s.0 == id) {
 					// They asked for it and still have what came: send the rest.
 					let sources: Vec<_> = (self.config.resolve)(path).into_iter().collect();
@@ -1228,6 +1263,7 @@ impl Pump {
 					self.enqueue(Start {
 						job,
 						sources: Some(sources),
+						keep: false,
 					});
 				}
 			}
@@ -1246,11 +1282,12 @@ impl Pump {
 				let start = Start {
 					job,
 					sources: known.and_then(|s| s.sources),
+					keep: false,
 				};
 				if let Some(k) = self.known.get_mut(&id) {
 					*k = start.clone();
 				}
-				self.enqueue(start);
+				self.enqueue_anew(start);
 			}
 			Cmd::Dropped(id) => {
 				self.asking.remove(&id);
@@ -1269,14 +1306,15 @@ impl Pump {
 						outgoing,
 					})
 				});
+				self.known.remove(&id);
+				// First on disk, then told: the app may send the same files again at once.
+				store::discard(&dir, &self.key, &id);
 				if let Some(a) = left {
 					self.tell(&self.job_of(&id, &a), State::Failed(Reason::Cancelled));
 				}
 				if Job::load(&dir, &id).is_some_and(|j| j.peer == self.key) {
 					Job::remove(&dir, &id);
 				}
-				self.known.remove(&id);
-				store::discard(&dir, &self.key, &id);
 			}
 			Cmd::Cancel(id) => {
 				self.fetches.lock().unwrap().retain(|f| f.id != id);
@@ -1311,7 +1349,7 @@ impl Pump {
 					// The other side forgets it too.
 					job.dropped = true;
 					job.asked.clear();
-					self.enqueue(Start { job, sources: None });
+					self.enqueue(Start::stored(job));
 				} else if asking {
 					// Cancelled here while the question was on its way: the app knows, the peer does
 					// not.
@@ -1320,7 +1358,7 @@ impl Pump {
 						dropped: true,
 						..Job::new(self.key.clone(), String::new(), nothing())
 					};
-					self.enqueue(Start { job, sources: None });
+					self.enqueue(Start::stored(job));
 				}
 			}
 		}
@@ -1468,6 +1506,11 @@ impl Pump {
 			}
 			Frame::Reset { pipe, code } => {
 				let _ = self.sender.send(&Frame::ResetAck { pipe }.encode()).await;
+				let known = self.pipes.iter().any(|p| p.id == pipe);
+				if !known && !self.closed.iter().any(|c| c.0 == pipe) {
+					// It was quicker than what it takes back.
+					self.remember(pipe, code);
+				}
 				if let Some(i) = self.pipes.iter().position(|p| p.id == pipe) {
 					let p = &mut self.pipes[i];
 					if code == 0 && p.worker.is_some() && p.done_at.is_none() {
@@ -1572,6 +1615,14 @@ impl Pump {
 			i -= (old < i) as usize;
 		}
 		if !matches!(first, Control::Drop { .. }) {
+			// Said in another session while this one waited for the answer.
+			let job = Job::load(&self.config.state_dir, &id).filter(|j| j.peer == self.key);
+			if store::given_up(&self.config.state_dir, &id) {
+				return self.close(i, Reason::Cancelled.code(), now);
+			}
+			if ours && job.is_some_and(|j| j.paused) {
+				return self.close(i, Reason::Paused.code(), now);
+			}
 			if self.relay.spent() {
 				return self.close(i, Reason::RelayLimit.code(), now);
 			}
@@ -1755,8 +1806,8 @@ impl Pump {
 				}
 			}
 			End::Stopped(why) => {
+				// (The worker has noted why. By now it may go on in another session.)
 				self.close(i, why.code(), now);
-				self.settle(&id, why);
 				if cancelled && why.resumable() {
 					self.command(Cmd::Cancel(id), now);
 				}

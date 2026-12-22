@@ -706,10 +706,11 @@ struct Quick(Arc<std::sync::Mutex<Inner>>);
 #[derive(Default)]
 struct Inner {
 	engine: Option<Transfers>,
-	armed: Option<(State, Say)>,
+	armed: Option<(State, Then)>,
 }
 
 type Say = fn(&Transfers, &str);
+type Then = Box<dyn FnOnce(&Transfers, &str) + Send>;
 
 impl Quick {
 	fn listen(&self, config: &mut pulsar_core::transfer::Config) {
@@ -718,7 +719,7 @@ impl Quick {
 			let (id, state) = (s.id.clone(), s.state);
 			tell(s);
 			let mut g = me.0.lock().unwrap();
-			if g.armed.is_some_and(|(when, _)| when == state) {
+			if g.armed.as_ref().is_some_and(|(when, _)| *when == state) {
 				let say = g.armed.take().unwrap().1;
 				say(g.engine.as_ref().unwrap(), &id);
 			}
@@ -726,8 +727,18 @@ impl Quick {
 	}
 
 	fn arm(&self, engine: &Transfers, when: State, say: Say) {
+		self.arm_with(engine, when, say);
+	}
+
+	fn arm_with(
+		&self,
+		engine: &Transfers,
+		when: State,
+		say: impl FnOnce(&Transfers, &str) + Send + 'static,
+	) {
+		let then: Then = Box::new(say);
 		let mut g = self.0.lock().unwrap();
-		(g.engine, g.armed) = (Some(engine.clone()), Some((when, say)));
+		(g.engine, g.armed) = (Some(engine.clone()), Some((when, then)));
 	}
 
 	fn done(&self) -> bool {
@@ -881,4 +892,237 @@ async fn a_fetch_on_its_way_can_be_stopped() {
 	assert!(stored(&r.c.config.state_dir).is_empty());
 	let id = fetch();
 	r.done(&id, LONG).await;
+}
+
+/// Given up and sent again at once: that is a new copy, and both sides know it.
+#[tokio::test(flavor = "multi_thread")]
+async fn sent_again_right_after_a_cancel() {
+	let (r, quick) = quick_rig("again", 934).await;
+	r.pair.impair(Link::delay_ms(5).rate(40_000, 100));
+	r.c.file("a.bin", 6_000_000);
+	let a = r.c.src().join("a.bin");
+	let send = |t: &Transfers| t.send(vec![Source::path(&a)], "");
+	until("known", SOON, || r.up().peer() == Peer::New).await;
+	for way in 0..5 {
+		let old = send(r.up());
+		if way < 4 {
+			until("it runs", SOON, || r.h.bytes(&old) > 300_000).await;
+		}
+		let new = match way {
+			0 | 4 => {
+				r.up().cancel(&old);
+				send(r.up())
+			}
+			1 => {
+				r.up().pause(&old);
+				until("paused", SOON, || {
+					r.c.is(&old, PAUSED) && r.h.is(&old, PAUSED)
+				})
+				.await;
+				secs(1).await;
+				r.up().cancel(&old);
+				send(r.up())
+			}
+			// In the callback, given up by either side.
+			_ => {
+				let new = Arc::new(std::sync::Mutex::new(None));
+				let (n, a, t) = (new.clone(), a.clone(), r.up().clone());
+				quick[1].arm_with(&t.clone(), CANCELLED, move |_, _| {
+					*n.lock().unwrap() = Some(t.send(vec![Source::path(&a)], ""));
+				});
+				if way == 2 {
+					r.up().cancel(&old);
+				} else {
+					r.down().pause(&old);
+					until("paused", SOON, || r.c.is(&old, PAUSED)).await;
+					secs(1).await;
+					r.down().cancel(&old);
+				}
+				until("sent again", SOON, || new.lock().unwrap().is_some()).await;
+				let new = new.lock().unwrap().clone();
+				new.unwrap()
+			}
+		};
+		// It is kept like any other, over a pause as well.
+		until(&format!("way {way}: it is stored and runs"), SOON, || {
+			r.h.bytes(&new) > 300_000 && stored(&r.c.config.state_dir).iter().any(|s| s.id == new)
+		})
+		.await;
+		assert_ne!(old, new, "way {way}");
+		assert!(r.c.is(&old, CANCELLED), "way {way}: {:?}", r.c.status(&old));
+		r.done(&new, LONG).await;
+	}
+	quick
+		.iter()
+		.for_each(|q| *q.0.lock().unwrap() = Inner::default());
+}
+
+/// Any number of words from both sides, from the callbacks and from another window: whatever came
+/// of them, what is said afterwards counts, and the copy arrives whole. (`STORM=n`: other words.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storm_of_words() {
+	let seed: u64 = std::env::var("STORM").map_or(1, |s| s.parse().unwrap());
+	let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+	let mut next = move |n: u64| {
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		(x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) % n
+	};
+	for up in [true, false] {
+		let windows = 1 + (seed + up as u64) % 2;
+		let name = format!("storm{windows}{up}");
+		let (r, quick) = quick_rig(&name, 940 + seed).await;
+		let second = match windows {
+			2 => Some(connect(&r.pair, &r.c).await),
+			_ => None,
+		};
+		let id = if up {
+			r.c.file("a.bin", 30_000_000);
+			r.up().send(vec![Source::path(r.c.src().join("a.bin"))], "")
+		} else {
+			r.h.file("a.bin", 30_000_000);
+			r.up().fetch("a.bin", false, r.c.saved())
+		};
+		let mut engines = vec![r.up().clone(), r.down()];
+		engines.extend(second.as_ref().and_then(|s| s.transfers.clone()));
+		let to = if up { &r.h } else { &r.c };
+		until("it runs", SOON, || to.bytes(&id) > 100_000).await;
+		for round in 0..4 {
+			let loss = [0.0, 0.05][round % 2];
+			r.pair
+				.impair(Link::delay_ms(3).rate(20_000, 100).loss(loss));
+			for _ in 0..1 + next(12) {
+				let e = &engines[next(engines.len() as u64) as usize];
+				let say: Say = match next(2) {
+					0 => |t, id| t.pause(id),
+					_ => |t, id| t.resume(id),
+				};
+				if next(3) == 0 {
+					let when = [PAUSED, State::Running][next(2) as usize];
+					quick[next(2) as usize].arm(e, when, say);
+				} else {
+					say(e, &id);
+				}
+				tokio::time::sleep(Duration::from_millis(
+					[0, 0, 1, 7, 20, 60][next(6) as usize],
+				))
+				.await;
+			}
+			quick
+				.iter()
+				.for_each(|q| *q.0.lock().unwrap() = Inner::default());
+			secs(1).await;
+			let what = format!("seed {seed}, {name}, round {round}");
+			let e = &engines[next(engines.len() as u64) as usize];
+			if next(2) == 0 {
+				e.pause(&id);
+				until(&format!("{what}: paused"), SOON, || {
+					r.c.is(&id, PAUSED) && r.h.is(&id, PAUSED)
+				})
+				.await;
+				secs(1).await;
+				assert!(r.c.is(&id, PAUSED) && r.h.is(&id, PAUSED), "{what}");
+			}
+			let e = &engines[next(engines.len() as u64) as usize];
+			e.resume(&id);
+			let runs = || r.c.is(&id, State::Running) && r.h.is(&id, State::Running);
+			until(&format!("{what}: it goes on"), SOON, runs).await;
+			// (It may have gone back to the last whole block, and be slow while packets get lost.)
+			let mut at = to.bytes(&id);
+			until(&format!("{what}: it moves"), SOON, || {
+				let now = to.bytes(&id);
+				runs() && std::mem::replace(&mut at, now) < now
+			})
+			.await;
+		}
+		r.pair.impair(Link::delay_ms(3));
+		r.done(&id, LONG).await;
+		assert_same(&r.c.src(), &r.h.saved());
+		assert_same(&r.h.src(), &r.c.saved());
+		assert!(stored(&r.c.config.state_dir).is_empty());
+	}
+}
+
+/// One window asks for a file, the other pauses and cancels it before the answer is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_on_its_way_can_be_stopped_from_another_window() {
+	let r = rig("early2", 935).await;
+	r.h.file("a.bin", 3_000_000);
+	let second = connect(&r.pair, &r.c).await;
+	let other = second.transfers.clone().unwrap();
+	until("known", SOON, || {
+		r.up().peer() == Peer::New && other.peer() == Peer::New
+	})
+	.await;
+	r.pair.impair(Link::delay_ms(150));
+	let id = r.up().fetch("a.bin", false, r.c.saved());
+	for round in 0..3 {
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		assert!(r.c.is(&id, State::Waiting), "round {round}");
+		other.pause(&id);
+		until(&format!("paused, round {round}"), SOON, || {
+			r.c.is(&id, PAUSED)
+		})
+		.await;
+		secs(2).await;
+		assert!(r.c.is(&id, PAUSED), "round {round}");
+		assert!(tree(&r.c.saved()).is_empty(), "round {round}");
+		r.up().resume(&id);
+	}
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	other.cancel(&id);
+	secs(2).await;
+	assert!(r.c.is(&id, CANCELLED) && tree(&r.c.saved()).is_empty());
+	assert!(stored(&r.c.config.state_dir).is_empty());
+}
+
+/// The same folder sent again with another answer, before the first one had its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_answer_counts_for_one_that_waits() {
+	let r = rig_with("answers", 936, |h, c| {
+		h.overwrite = Some(Arc::new(|_| true));
+		c.parallel = 1;
+	})
+	.await;
+	r.pair.impair(Link::delay_ms(5).rate(40_000, 100));
+	r.c.file("a.bin", 10_000_000);
+	r.c.file("Game/save", 1_000);
+	std::fs::create_dir_all(r.h.saved().join("Game")).unwrap();
+	let first = r.up().send(vec![Source::path(r.c.src().join("a.bin"))], "");
+	until("it runs", SOON, || r.h.bytes(&first) > 300_000).await;
+	let game = || vec![Source::path(r.c.src().join("Game"))];
+	let id = r.up().send_with(game(), "", Existing::Ask);
+	until("it waits", SOON, || r.c.is(&id, State::Waiting)).await;
+	assert_eq!(r.up().send_with(game(), "", Existing::Update), id);
+	r.done(&first, LONG).await;
+	r.done(&id, SOON).await;
+	assert_same(&r.c.src(), &r.h.saved());
+}
+
+/// Packets overtake each other: what a side takes back at once ("give me this", as the other side's
+/// offer was quicker) must not begin when the question itself arrives after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_taken_back_that_comes_late() {
+	let r = rig("late", 937).await;
+	r.h.file("a.bin", 1_000_000);
+	let ask = |pipe: u32, id: &str| {
+		let get = serde_json::json!({ "get": { "id": id, "path": "a.bin" } }).to_string();
+		let mut f = vec![0x0b, 1];
+		f.extend(pipe.to_be_bytes());
+		f.extend([0; 12]);
+		f.push(0);
+		f.extend((get.len() as u32).to_be_bytes());
+		f.extend(get.as_bytes());
+		f
+	};
+	let take_back = |pipe: u32| [&[0x0b, 4][..], &pipe.to_be_bytes(), &[1]].concat();
+	let (late, usual) = ("1".repeat(32), "2".repeat(32));
+	let host = r.down();
+	for f in [take_back(7), ask(7, &late), ask(8, &usual)] {
+		assert!(host.on_payload(&f));
+	}
+	until("the usual one is served", SOON, || r.h.status(&usual).is_some()).await;
+	secs(1).await;
+	assert!(r.h.status(&late).is_none(), "{:?}", r.h.status(&late));
 }

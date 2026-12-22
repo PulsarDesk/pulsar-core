@@ -13,7 +13,7 @@
 //! transfer goes on, the end of its partial file is read back, and so are small files that were not
 //! flushed. See [`Record::load`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -168,6 +168,18 @@ type Live = HashMap<(PathBuf, String), Vec<Source>>;
 static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(Mutex::default);
 /// Changing a job is reading it and writing it.
 static JOBS: Mutex<()> = Mutex::new(());
+
+/// Transfers the user has given up in this run of the app. Their jobs may still be there: the
+/// engine gets to it a little later.
+static GIVEN_UP: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
+
+pub fn give_up(dir: &Path, id: &str) {
+	GIVEN_UP.lock().unwrap().insert((dir.into(), id.into()));
+}
+
+pub fn given_up(dir: &Path, id: &str) -> bool {
+	GIVEN_UP.lock().unwrap().contains(&(dir.into(), id.into()))
+}
 
 /// Remember what a job sends for as long as the app runs.
 pub fn keep(dir: &Path, id: &str, sources: Vec<Source>) {
