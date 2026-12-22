@@ -40,8 +40,11 @@ pub enum GstEncoder {
 }
 
 impl GstEncoder {
-	/// Hardware-first probe/selection order, terminal software last.
-	pub const PRIORITY: [GstEncoder; 5] = [Self::Mpp, Self::Vaapi, Self::Va, Self::Nv, Self::X264];
+	/// Hardware-first probe/selection order, terminal software last. `Va` goes before `Vaapi`
+	/// (same wire id, the first that validates serves it): it converts colours on the GPU and
+	/// gstreamer-vaapi is gone upstream. GStreamer 1.20 has no `va` encoders, so there the
+	/// `Vaapi` family still serves the entry.
+	pub const PRIORITY: [GstEncoder; 5] = [Self::Mpp, Self::Va, Self::Vaapi, Self::Nv, Self::X264];
 
 	/// The gst element name for a codec, or `None` if this family can't emit it.
 	pub fn element(self, codec: VCodec) -> Option<&'static str> {
