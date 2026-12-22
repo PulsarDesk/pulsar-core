@@ -565,9 +565,16 @@ mod win {
 					tcp_port, owner, ..
 				} => {
 					if usbip.is_none() {
-						let Ok(method) = attach::method(None) else {
+						let method = match attach::method(None) {
+							Ok(m) => m,
 							// No driver: nothing can still be plugged in.
-							continue;
+							Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+							// There is one, it just did not answer.
+							Err(e) => {
+								tracing::warn!("pad cleanup: {e}");
+								retry.push(rec.clone());
+								continue;
+							}
 						};
 						match attach::local_imports(&method) {
 							Ok(i) => usbip = Some((method, i)),
