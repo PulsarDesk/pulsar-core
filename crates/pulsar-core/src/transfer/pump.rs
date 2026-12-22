@@ -27,6 +27,8 @@ const WINDOW: u64 = 4096;
 const INBOUND: usize = 8192;
 /// Transfers a peer may run at once.
 const PEER_PIPES: usize = 16;
+/// Transfers of a peer that may wait for its user's answer: each one is kept and shown here.
+const PEER_ASKS: usize = 64;
 /// File data waiting to be sent, per transfer.
 const QUEUED: usize = 128 * 1024;
 /// How long a peer is asked whether it knows this protocol before it counts as old.
@@ -241,7 +243,9 @@ impl Transfers {
 	}
 
 	fn command(&self, c: Cmd) {
-		let _ = self.0.cmds.send(c);
+		if let Err(mpsc::error::SendError(c)) = self.0.cmds.send(c) {
+			after_the_end(&self.0.config, &self.0.key, c);
+		}
 		self.0.wake.notify_one();
 	}
 
@@ -264,8 +268,8 @@ impl Transfers {
 	}
 
 	/// Answer a transfer that waits with a [question](super::Status::question): it goes on that
-	/// way. ([`Existing::Ask`] asks once more.) `false`: it is not waiting for an answer here.
-	/// To answer "no", [`cancel`](Self::cancel) it.
+	/// way, in the next session if this one is over. ([`Existing::Ask`] asks once more.) `false`:
+	/// it is not waiting for an answer here. To answer "no", [`cancel`](Self::cancel) it.
 	pub fn answer(&self, id: &str, existing: Existing) -> bool {
 		let here = Asked::get(&self.0.key, id).is_some_and(|a| a.question.answer_here);
 		if here {
@@ -444,6 +448,19 @@ impl Pump {
 				w.stop.stop(Reason::Disconnected);
 			}
 		}
+		// What the user said just now counts, though nobody is there to hear it.
+		self.cmds.close();
+		let answers = std::mem::take(&mut self.answers);
+		let mut late: Vec<_> = answers
+			.into_iter()
+			.map(|(i, e)| Cmd::Answer(i, e))
+			.collect();
+		while let Ok(c) = self.cmds.try_recv() {
+			late.push(c);
+		}
+		for c in late {
+			after_the_end(&self.config, &self.key, c);
+		}
 		if let Some((_, _, stop)) = &self.old_out {
 			stop.stop(Reason::Incomplete);
 		}
@@ -464,10 +481,7 @@ impl Pump {
 	}
 
 	fn tell(&self, job: &Job, state: State) {
-		let outgoing = matches!(job.what, What::Send { .. });
-		let mut r = Reporter::new(self.config.clone(), &job.id, &self.key, outgoing, &job.name);
-		r.status.state = state;
-		r.tell();
+		tell(&self.config, &self.key, job, state);
 	}
 
 	/// A stand-in for a transfer that has no job here.
@@ -659,6 +673,10 @@ impl Pump {
 					return;
 				}
 				set_paused(&dir, &id, false);
+				if self.asking.contains(&id) {
+					// Only the other side's user can say how.
+					return;
+				}
 				// It asks again if it still has to.
 				Asked::take(&self.key, &id);
 				if let Some(mut j) = Job::load(&dir, &id).filter(|j| !j.asked.is_empty()) {
@@ -733,7 +751,7 @@ impl Pump {
 					return;
 				}
 				let asked = Asked::take(&self.key, &id).map(|a| self.job_of(&id, &a));
-				self.asking.remove(&id);
+				let asking = self.asking.remove(&id);
 				let queued = self.unqueue(&id).map(|s| s.job).or(asked);
 				let left = store::stored(&dir)
 					.into_iter()
@@ -761,6 +779,22 @@ impl Pump {
 					// The other side forgets it too.
 					job.dropped = true;
 					job.asked.clear();
+					self.enqueue(Start {
+						job,
+						sources: Vec::new(),
+					});
+				} else if asking {
+					// Cancelled here while the question was on its way: the app knows, the peer does
+					// not.
+					let what = What::Fetch {
+						path: String::new(),
+						into: PathBuf::new(),
+					};
+					let job = Job {
+						id,
+						dropped: true,
+						..Job::new(self.key.clone(), String::new(), what)
+					};
 					self.enqueue(Start {
 						job,
 						sources: Vec::new(),
@@ -900,8 +934,15 @@ impl Pump {
 					self.remember(pipe, code);
 					match p.worker {
 						Some(w) if p.done_at.is_none() && code == ASKED => {
+							if !p.ours && self.asking.len() >= PEER_ASKS {
+								w.stop.stop(Reason::Busy);
+								return;
+							}
 							w.stop.asked();
-							self.asking.insert(p.transfer);
+							self.asking.insert(p.transfer.clone());
+							if self.cancelled.remove(&p.transfer) {
+								self.command(Cmd::Cancel(p.transfer), now);
+							}
 						}
 						Some(w) if p.done_at.is_none() => {
 							// The pipe is gone, so its end is not heard any more.
@@ -948,6 +989,17 @@ impl Pump {
 		}
 		if !ours && self.active(&id) {
 			return self.close(i, Reason::Busy.code(), now);
+		}
+		if !matches!(first, Control::Drop { .. }) {
+			// The other side's user has answered; or it asks again.
+			self.asking.remove(&id);
+			if Asked::get(&self.key, &id).is_some_and(|a| !a.question.answer_here) {
+				Asked::take(&self.key, &id);
+			}
+			let asks = matches!(&first, Control::Offer { existing: Some(e), .. } if e == "ask");
+			if asks && !ours && self.asking.len() >= PEER_ASKS {
+				return self.close(i, Reason::Busy.code(), now);
+			}
 		}
 		self.pipes[i].transfer = id.clone();
 		let (config, peer) = (self.config.clone(), self.key.clone());
@@ -1477,6 +1529,35 @@ impl Pipe {
 				self.tx.write(b);
 			}
 		}
+	}
+}
+
+fn tell(config: &Config, key: &str, job: &Job, state: State) {
+	let outgoing = matches!(job.what, What::Send { .. });
+	let mut r = Reporter::new(config.clone(), &job.id, key, outgoing, &job.name);
+	r.status.state = state;
+	r.tell();
+}
+
+/// The user answers or gives up a transfer when its session is over: the next one goes by it.
+fn after_the_end(config: &Config, key: &str, c: Cmd) {
+	let dir = &config.state_dir;
+	let (job, state) = match c {
+		Cmd::Answer(id, existing) => (
+			store::answer_later(dir, key, &id, existing),
+			State::Paused(Reason::Disconnected),
+		),
+		Cmd::Cancel(id) => {
+			let job = Job::load(dir, &id).filter(|j| j.peer == key && !j.dropped);
+			store::discard(dir, key, &id);
+			(job, State::Failed(Reason::Cancelled))
+		}
+		_ => return,
+	};
+	if let Some(job) = job {
+		// Not on the app's thread: it may hold a lock that its callback takes.
+		let (config, key) = (config.clone(), key.to_string());
+		std::thread::spawn(move || tell(&config, &key, &job, state));
 	}
 }
 

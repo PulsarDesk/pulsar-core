@@ -415,3 +415,95 @@ async fn thousands_of_unchanged_files() {
 	);
 	assert_same(&r.c.src(), &r.h.saved());
 }
+
+/// A finished transfer that had asked stays finished when the session ends, on both sides.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_question_is_over() {
+	for fetch in [false, true] {
+		let r = rig_with("up-over", 1000 + fetch as u64, asking).await;
+		let (from, to) = if fetch { (&r.h, &r.c) } else { (&r.c, &r.h) };
+		an_older_game(from, to);
+		let id = if fetch {
+			r.up().fetch("Game", r.c.saved())
+		} else {
+			r.up().send(game(&r.c), "")
+		};
+		both_wait(&r, &id).await;
+		assert!(r.up().answer(&id, Existing::Update));
+		r.done(&id, LONG).await;
+		drop(r.client);
+		secs(9).await;
+		for s in [&r.h, &r.c] {
+			assert!(s.is(&id, State::Done), "{:?}", s.status(&id));
+		}
+	}
+}
+
+/// The user answers when the connection is gone already, through the handle the app still has.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_after_the_session_is_not_lost() {
+	let mut r = rig_with("up-late", 1010, asking).await;
+	an_older_game(&r.c, &r.h);
+	let no = r.up().send(
+		vec![Source::path(r.c.src().join("Game/data")).named("Game")],
+		"",
+	);
+	let yes = r.up().send(game(&r.c), "");
+	both_wait(&r, &yes).await;
+	both_wait(&r, &no).await;
+	let files = r.up().clone();
+	r.pair.impair(Link::cut());
+	until("the client gave up", SOON, || {
+		r.client.log.ended().is_some()
+	})
+	.await;
+	secs(1).await;
+	assert!(files.answer(&yes, Existing::Update));
+	files.cancel(&no);
+	until("told", SOON, || {
+		r.c.is(&yes, State::Paused(Reason::Disconnected))
+			&& r.c.is(&no, State::Failed(Reason::Cancelled))
+	})
+	.await;
+	drop(files);
+	r.pair.impair(Link::delay_ms(5));
+	r.client = connect(&r.pair, &r.c).await;
+	r.done(&yes, LONG).await;
+	assert_updated(&r.c, &r.h);
+	assert!(asked(&r.c, &no).is_none());
+}
+
+/// "Continue" on the side that is not asked changes nothing; it can still cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_other_side_cannot_continue_a_question_but_cancel_it() {
+	let r = rig_with("up-other", 1020, asking).await;
+	an_older_game(&r.c, &r.h);
+	let id = r.up().send(game(&r.c), "");
+	both_wait(&r, &id).await;
+	r.down().resume(&id);
+	secs(1).await;
+	both_wait(&r, &id).await;
+	r.down().cancel(&id);
+	let over = State::Failed(Reason::Cancelled);
+	until("both know", SOON, || r.h.is(&id, over) && r.c.is(&id, over)).await;
+}
+
+/// A guest cannot pile up questions on the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn questions_are_limited() {
+	let r = rig_with("up-flood", 1030, asking).await;
+	r.c.file("Game/a", 10);
+	std::fs::create_dir_all(r.h.saved().join("Game")).unwrap();
+	let ids: Vec<_> = (0..100)
+		.map(|i| r.up().send(game(&r.c), &format!("{i}")))
+		.collect();
+	let busy = State::Paused(Reason::Busy);
+	until("all are answered", LONG, || {
+		ids.iter()
+			.all(|id| asked(&r.c, id).is_some() || r.c.is(id, busy))
+	})
+	.await;
+	secs(1).await;
+	let waiting = ids.iter().filter(|id| asked(&r.h, id).is_some()).count();
+	assert_eq!(waiting, 64);
+}

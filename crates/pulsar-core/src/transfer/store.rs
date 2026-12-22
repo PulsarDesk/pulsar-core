@@ -553,6 +553,15 @@ pub fn answer(state_dir: &Path, id: &str, existing: Existing) -> bool {
 	true
 }
 
+/// The same through a [`Transfers`](super::Transfers) whose session is over. Returns the transfer.
+pub fn answer_later(state_dir: &Path, peer: &str, id: &str, existing: Existing) -> Option<Job> {
+	let mut j = Job::load(state_dir, id).filter(|j| j.peer == peer && !j.dropped)?;
+	(j.existing, j.paused) = (existing, false);
+	j.asked.clear();
+	j.save(state_dir);
+	Some(j)
+}
+
 fn delete_log(log: &Path) {
 	if let Some((h, _)) = head_of(log) {
 		let part = part_path(&h.root, &key(&h.peer, &h.id));
