@@ -526,7 +526,8 @@ impl Relay {
 	}
 
 	fn used(&self) -> u64 {
-		self.sent + self.received.max(self.peer_sent)
+		// (The other side may say any number.)
+		self.sent.saturating_add(self.received.max(self.peer_sent))
 	}
 
 	fn spent(&self) -> bool {
@@ -2119,4 +2120,37 @@ fn nothing() -> What {
 /// `why` it stands still; `None`: it goes on.
 fn set_paused(dir: &std::path::Path, key: &str, id: &str, why: Option<Reason>) -> Option<Job> {
 	Job::update(dir, key, id, |j| (j.paused, j.why) = (why.is_some(), why))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The other side, and the relay, may state any number.
+	#[test]
+	fn a_silly_relay_limit_is_harmless() {
+		for theirs in [0, 1, 1000, u64::MAX] {
+			for peer_sent in [0, u64::MAX] {
+				let r = Relay {
+					ours: 1000,
+					theirs,
+					sent: 10,
+					received: 20,
+					peer_sent,
+					on: true,
+					told: 0,
+				};
+				let small = theirs == 1 || peer_sent == u64::MAX;
+				assert_eq!(r.spent(), small, "{r:?}");
+				assert!(!Relay { on: false, ..r }.spent());
+			}
+		}
+		let r = Relay {
+			ours: u64::MAX,
+			sent: 1 << 60,
+			on: true,
+			..Relay::default()
+		};
+		assert!(!r.spent());
+	}
 }
