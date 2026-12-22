@@ -148,8 +148,17 @@ pub fn start_pipeline(
 	Ok(cap)
 }
 
+/// A buffer's PTS as running time. x264enc, `vah26X(lp)enc` and NVENC move their output PTS (and
+/// segment) 1000 hours ahead to leave room for negative DTS: only running time compares across
+/// the encoder.
+pub(super) fn running_time(pad: &gst::Pad, buf: &gst::BufferRef) -> Option<gst::ClockTime> {
+	let event = pad.sticky_event::<gst::event::Segment>(0)?;
+	let segment = event.segment().downcast_ref::<gst::ClockTime>()?;
+	segment.to_running_time(buf.pts()?)
+}
+
 /// Pad probes on the encoder element: raw frames in (sink) and encoded frames out (src), timed
-/// by PTS. Every buffer leaving the src pad counts as an encoded frame.
+/// by PTS ([`running_time`]). Every buffer leaving the src pad counts as an encoded frame.
 fn attach_meter(enc: &gst::Element, encoded: Arc<AtomicU64>, on_ms: Option<EncodeMsFn>) -> bool {
 	let (Some(sink), Some(src)) = (enc.static_pad("sink"), enc.static_pad("src")) else {
 		tracing::warn!("gst encoder has no static sink/src pad — no encode meter");
@@ -158,8 +167,8 @@ fn attach_meter(enc: &gst::Element, encoded: Arc<AtomicU64>, on_ms: Option<Encod
 	let timer = Arc::new(Mutex::new(EncodeTimer::default()));
 	{
 		let timer = timer.clone();
-		sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-			if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+		sink.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+			if let Some(pts) = info.buffer().and_then(|b| running_time(pad, b)) {
 				timer
 					.lock()
 					.unwrap_or_else(|e| e.into_inner())
@@ -168,10 +177,10 @@ fn attach_meter(enc: &gst::Element, encoded: Arc<AtomicU64>, on_ms: Option<Encod
 			gst::PadProbeReturn::Ok
 		});
 	}
-	src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+	src.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
 		if let Some(buf) = info.buffer() {
 			encoded.fetch_add(1, Ordering::Relaxed);
-			if let Some(pts) = buf.pts() {
+			if let Some(pts) = running_time(pad, buf) {
 				let due = timer
 					.lock()
 					.unwrap_or_else(|e| e.into_inner())
