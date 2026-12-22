@@ -315,7 +315,8 @@ change whose time was put back.
    can set, corrected by the difference of the two clocks. Within the 3 s both may have been written
    at the same moment, as the saves of a game that runs on both sides. Without change times (FAT,
    exFAT, an app's own files as the source) the time here must be in whole milliseconds, as a copy
-   sets it; one that a program left by writing nearly never is.
+   sets it; one that a program left by writing nearly never is. Where the disk here keeps no exact
+   times every file has such a time, so there it never decides.
 3. Same size and anything else: the contents are compared by SHA-256 per 4 MiB block, each side
    reading its own disk. Files of one block send their checksum along in `Want`, so tens of
    thousands of touched files cost no round trip each. When all is the same nothing is written; the
@@ -343,6 +344,9 @@ back, and it may have been written to since. It is looked at like any other. And
 compared equal gets the source's time, size, times and identity must be what they were before the
 first byte was read; else, or if it was written to in the last 3 s, it is read once more, and left
 (`Changed`) if it differs.
+
+A sender may offer a file again that changed while it was read, three times in all. One that has the
+same place compared more than 10 times in a transfer is not honest: the transfer ends (`Protocol`).
 
 **Parts of large files.** A changed file over 4 MiB is compared the same way: `Begin {compare: n}`,
 then the receiver tells `Sum {of: n}` for the blocks of its old file, 16 ahead, and the sender

@@ -39,6 +39,9 @@ const COMPARE_AHEAD: u64 = 16;
 /// Two files are written at the same time for all that the clocks tell when it is less than this
 /// (ms): FAT keeps 2 s, and systems look at the clock only every few ms.
 const AT_ONCE: i64 = 3_000;
+/// So often one place is compared in one transfer. A sender offers a file that changes while it is
+/// read three times; one that goes on like that only keeps the disk here busy.
+const LOOKS: u8 = 10;
 /// Offered names that become one and the same here get this many numbers in an update.
 const NUMBERS: u32 = 100;
 
@@ -566,6 +569,8 @@ struct Saver {
 	claimed: HashMap<u64, u64>,
 	/// Numbered files that were taken for an earlier copy by their size and time alone.
 	guessed: HashSet<u64>,
+	/// How often a place was compared by content.
+	looks: HashMap<u64, u8>,
 	/// Update: folders [`Config::overwrite`] agreed to.
 	agreed: HashSet<String>,
 	/// The names at the top that the journal has.
@@ -599,6 +604,7 @@ impl Saver {
 			names: Names::default(),
 			claimed: HashMap::new(),
 			guessed: HashSet::new(),
+			looks: HashMap::new(),
 			agreed: HashSet::new(),
 		}
 	}
@@ -936,8 +942,9 @@ impl Saver {
 				false => Compared::Unsure,
 			};
 		}
-		// A near time may be the rounded one of a copy, or a file written a moment earlier.
-		if !exact {
+		// A near time may be the rounded one of a copy, or a file written a moment earlier. So may
+		// an equal one where times are coarse.
+		if !exact || self.step > 1 {
 			return Compared::Unsure;
 		}
 		let placed = existing::placed(&self.at(here), m);
@@ -1078,7 +1085,13 @@ impl Saver {
 		if same == Compared::Same {
 			return Ok(Some(Found::Same));
 		}
-		let guessed = self.guessed.contains(&store::path_hash(&here));
+		let place = store::path_hash(&here);
+		let looks = self.looks.entry(place).or_default();
+		*looks += 1;
+		if *looks > LOOKS {
+			return Err(Fail::Stop(Reason::Protocol));
+		}
+		let guessed = self.guessed.contains(&place);
 		if !self.modern {
 			if guessed {
 				return Err(IN_THE_WAY);

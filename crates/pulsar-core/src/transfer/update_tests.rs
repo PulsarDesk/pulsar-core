@@ -1244,6 +1244,9 @@ fn a_time_nobody_set_is_not_trusted() {
 			(0, 10, 7, modern),
 			(0, 2000, 7, true),
 			(0, 1, 7, true),
+			// Whoever writes there leaves such a time.
+			(0, 10, 0, modern),
+			(0, 2000, 0, modern),
 		] {
 			let mut r = Rig::new("up-unset");
 			r.config.coarse = Some(coarse);
@@ -1294,6 +1297,46 @@ fn a_numbered_file_that_only_looks_like_ours_stays() {
 	assert_eq!(problems(&x.r), [("Game/a_b", Reason::DiskError, way)]);
 	assert_eq!(get(&r.dst("Game/a_b (1)")), b"mine");
 	assert_eq!(get(&r.dst("Game/a_b")), b"one");
+}
+
+/// Offering one file again and again makes the target read it a few times, not for ever.
+#[test]
+fn a_sender_that_asks_for_the_same_comparison_for_ever() {
+	for size in [1000, 9 * MIB] {
+		let r = Rig::new("up-hostile");
+		put(&r.dst("Game/a"), &noise(size, 1));
+		let mut l = Live::new(&r, 0);
+		assert_eq!(l.answer(), Some(Control::Accept { update: true }));
+		let mut wanted = 0;
+		for i in 0..1000 {
+			let e = entry("Game/a", size, 1_000_000_000_000 + i);
+			if l.input.send(Record::Control(e).encode()).is_err() {
+				break;
+			}
+			let mut a = l.answer();
+			while matches!(a, Some(Control::Sum { .. })) {
+				a = l.answer();
+			}
+			match a {
+				Some(Control::Want { .. }) => wanted += 1,
+				None => break,
+				a => panic!("{a:?}"),
+			}
+			let begin = Control::Begin {
+				from: 0,
+				compare: i as u32 + 1,
+			};
+			let end = Control::End {
+				ok: false,
+				differs: false,
+			};
+			for c in [begin, end] {
+				let _ = l.input.send(Record::Control(c).encode());
+			}
+		}
+		assert!((3..=20).contains(&wanted), "{size}: {wanted}");
+		assert_eq!(l.thread.join().unwrap(), End::Stopped(Reason::Protocol));
+	}
 }
 
 /// How long a look at a folder takes in which nothing changed. `PULSAR_TARGET`: a folder on the
