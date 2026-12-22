@@ -7,7 +7,9 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 `transfer/`, design in [file-transfer.md](file-transfer.md). Unit and session_e2e tests pass on
 Linux; Windows, macOS, Android and iOS are type-checked only; the PS5 target was not compiled.
 Next: the apps (hand `Transfers` to `DataHandlers::transfers`, feed it in the client loops, replace
-their own reassembly), then a real folder over Wi-Fi. Open: whether large copies may use the
+their own reassembly), then a real folder over Wi-Fi. On branch `feat/transfer-update`: updating a
+folder that exists. An app that wants it sets `Config::existing = Ask`, shows `Status::question()`,
+calls `Transfers::answer`, and on a host sets `Config::overwrite`. Open: whether large copies may use the
 official relay.
 
 ## Pen + multi-touch — branch `parity/pen-touch`, LOCAL, untested on hardware
