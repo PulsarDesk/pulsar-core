@@ -12,19 +12,22 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use super::existing::{change_time, mtime, now_ms};
 use super::store::hex;
 use super::wire::{Control, Entry, Problem, Record, BLOCK, PIECE};
 use super::work::{Claim, End, Port, Reporter};
-use super::{paths, Config, Reason, Source, State};
+use super::{paths, Config, Existing, Obstacle, Question, Reason, Source, State};
 
 /// Files announced ahead of the one being sent.
 const AHEAD: usize = 512;
 /// A file that changed while it was read is sent again so often.
 const TRIES: u32 = 3;
+/// Folder names told for the question, in bytes: a record holds 65 KB.
+const FOLDERS_TOLD: usize = 32 * 1024;
 
 /// The name a source gets on the other side.
 pub fn name_of(s: &Source) -> String {
@@ -63,6 +66,22 @@ enum Step {
 	Problem(Problem),
 }
 
+/// The sources with the names they get. Two with one name: the second gets a number.
+fn named(sources: Vec<Source>) -> Vec<(Source, String)> {
+	let mut taken = HashSet::new();
+	let name = |s: Source| {
+		let name = name_of(&s).replace(['/', '\0'], "_");
+		let mut unique = name.clone();
+		let mut n = 1;
+		while !taken.insert(unique.clone()) {
+			unique = paths::numbered(&name, n, s.path.is_dir());
+			n += 1;
+		}
+		(s, unique)
+	};
+	sources.into_iter().map(name).collect()
+}
+
 /// Walks the sources in a fixed order, one folder listing in memory per level.
 struct Walk {
 	sources: std::vec::IntoIter<(Source, String)>,
@@ -76,23 +95,8 @@ struct Walk {
 
 impl Walk {
 	fn new(sources: Vec<Source>) -> Self {
-		// Two sources with one name: the second gets a number.
-		let mut taken = HashSet::new();
-		let named: Vec<_> = sources
-			.into_iter()
-			.map(|s| {
-				let name = name_of(&s).replace(['/', '\0'], "_");
-				let mut unique = name.clone();
-				let mut n = 1;
-				while !taken.insert(unique.clone()) {
-					unique = paths::numbered(&name, n, s.path.is_dir());
-					n += 1;
-				}
-				(s, unique)
-			})
-			.collect();
 		Self {
-			sources: named.into_iter(),
+			sources: named(sources).into_iter(),
 			filter: None,
 			levels: Vec::new(),
 			links: 0,
@@ -129,12 +133,7 @@ impl Walk {
 			} else {
 				std::fs::symlink_metadata(&path)
 			};
-			let problem = |reason| {
-				Some(Step::Problem(Problem {
-					path: rel.clone(),
-					reason,
-				}))
-			};
+			let problem = |reason| Some(Step::Problem(Problem::new(rel.clone(), reason)));
 			let Ok(meta) = meta else {
 				return problem(Reason::Unreadable);
 			};
@@ -147,10 +146,7 @@ impl Walk {
 					match e {
 						Ok(e) => names.push(e.file_name()),
 						Err(_) => {
-							self.cut = Some(Problem {
-								path: rel.clone(),
-								reason: Reason::Unreadable,
-							});
+							self.cut = Some(Problem::new(rel.clone(), Reason::Unreadable));
 							break;
 						}
 					}
@@ -195,15 +191,8 @@ fn describe(path: String, m: &Metadata) -> Entry {
 		size: m.len(),
 		mtime: mtime(m),
 		exec,
+		changed: 0,
 	}
-}
-
-fn mtime(m: &Metadata) -> i64 {
-	let since = m
-		.modified()
-		.ok()
-		.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-	since.map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Never wait on a pipe that took the place of a file.
@@ -275,6 +264,7 @@ pub struct Outgoing {
 	pub sources: Vec<Source>,
 	/// It ran before, so its source was there once.
 	pub begun: bool,
+	pub existing: Existing,
 }
 
 pub fn run(mut port: Port, out: Outgoing, config: Config) -> End {
@@ -282,12 +272,42 @@ pub fn run(mut port: Port, out: Outgoing, config: Config) -> End {
 	let mut report = Reporter::new(config, &out.id, &out.peer, true, &out.name);
 	// Held until the last report: the worker that takes over reports after it.
 	let claim = Claim::take(&dir, &out.peer, &out.id, true, &port.stop);
+	let name = out.name.clone();
 	let r = match &claim {
 		Ok(_) => send(&mut port, out, &mut report),
 		Err(why) => Err(*why),
 	};
+	if port.stop.was_asked() {
+		// The device that fetches this asks its own user.
+		report.question = Some(Question {
+			folders: vec![name],
+			answer_here: false,
+		});
+	}
 	let r = r.map_err(|why| if port.stop.on() { port.stop.why() } else { why });
 	report.finish(r)
+}
+
+/// A file the receiver wants.
+struct Wanted {
+	found: Found,
+	/// From where, and the checksum of the block before.
+	from: u64,
+	tail: String,
+	/// What it has to compare with, see [`Control::Want`].
+	old: u64,
+	sum: String,
+	check: Option<Obstacle>,
+}
+
+/// How reading a file ended.
+enum Sent {
+	Whole,
+	Failed,
+	/// It is not what was announced any more.
+	Changed,
+	/// It differs from the one over there, which cannot be replaced.
+	Differs(Obstacle),
 }
 
 struct Reader<'a> {
@@ -297,8 +317,12 @@ struct Reader<'a> {
 	walked: bool,
 	/// Announced, not answered yet.
 	asked: VecDeque<Found>,
-	/// To send: from where, and the checksum of the block before.
-	wanted: VecDeque<(Found, u64, String)>,
+	wanted: VecDeque<Wanted>,
+	/// It goes into a folder that exists.
+	update: bool,
+	/// Files compared so far, and the checksums that came for the last one.
+	compared: u32,
+	sums: VecDeque<String>,
 	/// Changed while they were read: announced again.
 	again: Vec<Found>,
 	count: Counting,
@@ -322,19 +346,53 @@ fn send(port: &mut Port, out: Outgoing, report: &mut Reporter) -> Result<(), Rea
 		});
 	}
 	let folder = out.sources.len() > 1 || out.sources[0].path.is_dir();
+	let mut room = FOLDERS_TOLD;
+	let folders: Vec<String> = named(out.sources.clone())
+		.into_iter()
+		.filter(|(s, _)| s.path.is_dir())
+		.map(|(_, name)| name)
+		.take_while(|n| {
+			// JSON may write a byte with six.
+			let fits = room.checked_sub(n.len() * 6 + 4);
+			room = fits.unwrap_or(0);
+			fits.is_some()
+		})
+		.collect();
+	let existing = match out.existing {
+		Existing::NewCopy => "new_copy",
+		Existing::Update => "update",
+		Existing::Ask => "ask",
+	};
 	port.control(Control::Offer {
 		id: out.id,
 		name: out.name,
 		dest: out.dest,
 		folder,
+		existing: Some(existing.into()),
+		folders: folders.clone(),
+		now: now_ms(),
 	})?;
-	loop {
+	let update = loop {
 		match port.next(Duration::from_secs(1))? {
-			Some(Record::Control(Control::Accept {})) => break,
+			Some(Record::Control(Control::Accept { update })) => break update,
+			Some(Record::Control(Control::Exists { folders: there }))
+				if out.existing == Existing::Ask =>
+			{
+				// Only what we offered is worth showing.
+				let folders: Vec<_> = folders.into_iter().filter(|f| there.contains(f)).collect();
+				if folders.is_empty() {
+					return Err(Reason::Protocol);
+				}
+				report.question = Some(Question {
+					folders,
+					answer_here: true,
+				});
+				return Err(Reason::Other);
+			}
 			Some(_) => return Err(Reason::Protocol),
 			None => {}
 		}
-	}
+	};
 	report.set(State::Running);
 	let count = Counting::start(out.sources.clone());
 	let there = |p: &PathBuf| std::fs::metadata(p).is_ok();
@@ -347,6 +405,9 @@ fn send(port: &mut Port, out: Outgoing, report: &mut Reporter) -> Result<(), Rea
 		walked: false,
 		asked: VecDeque::new(),
 		wanted: VecDeque::new(),
+		update,
+		compared: 0,
+		sums: VecDeque::new(),
 		again: Vec::new(),
 		count,
 		told_total: (0, false),
@@ -362,13 +423,21 @@ impl Reader<'_> {
 			self.totals()?;
 			while self.asked.len() + self.wanted.len() < AHEAD && self.announce()? {}
 			self.answers(Duration::ZERO)?;
-			if let Some((f, from, tail)) = self.wanted.pop_front() {
-				self.file(f, from, &tail)?;
+			if let Some(w) = self.wanted.pop_front() {
+				self.file(w)?;
 			} else if !self.asked.is_empty() {
 				self.answers(Duration::from_millis(250))?;
 			} else if self.walked && self.again.is_empty() {
 				break;
 			}
+		}
+		// The count of a small copy may come after it, and a finished one should have its totals.
+		for _ in 0..100 {
+			self.totals()?;
+			if self.told_total.1 {
+				break;
+			}
+			self.answers(Duration::from_millis(5))?;
 		}
 		self.report.status.current.clear();
 		self.report.status.links = self.walk.links;
@@ -396,25 +465,29 @@ impl Reader<'_> {
 			},
 		};
 		match step {
-			Step::Item(f) => {
+			Step::Item(mut f) => {
+				if self.update && !f.entry.dir {
+					f.entry.changed =
+						std::fs::metadata(&f.path).map_or(0, |m| change_time(&f.path, &m));
+				}
 				self.port.control(Control::Entry(f.entry.clone()))?;
 				if !f.entry.dir {
 					self.asked.push_back(f);
 				}
 			}
-			Step::Problem(p) => self.problem(p.path, p.reason)?,
+			Step::Problem(p) => self.problem(p)?,
 		}
 		Ok(true)
 	}
 
-	fn problem(&mut self, path: String, reason: Reason) -> Result<(), Reason> {
+	fn problem(&mut self, p: Problem) -> Result<(), Reason> {
 		// Not this file but the disk it is on went away: stand still, or all the rest would be left
 		// out one by one and the copy end as done.
-		if reason == Reason::Unreadable && self.roots.iter().any(|r| std::fs::metadata(r).is_err())
+		if p.reason == Reason::Unreadable
+			&& self.roots.iter().any(|r| std::fs::metadata(r).is_err())
 		{
-			return Err(reason);
+			return Err(p.reason);
 		}
-		let p = Problem { path, reason };
 		self.report.problem(p.clone());
 		self.port.control(Control::Problem(p))
 	}
@@ -445,19 +518,42 @@ impl Reader<'_> {
 				return Err(Reason::Protocol);
 			};
 			match c {
-				Control::Want { from, tail } => {
-					let f = self.asked.pop_front().ok_or(Reason::Protocol)?;
-					if from > f.entry.size || from % BLOCK != 0 {
+				Control::Want {
+					from,
+					tail,
+					old,
+					sum,
+					check,
+				} => {
+					let found = self.asked.pop_front().ok_or(Reason::Protocol)?;
+					if from > found.entry.size || from % BLOCK != 0 {
 						return Err(Reason::Protocol);
 					}
-					self.wanted.push_back((f, from, tail));
+					self.wanted.push_back(Wanted {
+						found,
+						from,
+						tail,
+						old: if self.update { old } else { 0 },
+						sum,
+						check,
+					});
 				}
-				Control::Skip { problem } => {
+				Control::Sum { of, sum } => {
+					// What is left over from a file that ended early is of no use.
+					if of == self.compared {
+						if self.sums.len() >= 1024 || sum.len() > 64 {
+							return Err(Reason::Protocol);
+						}
+						self.sums.push_back(sum);
+					}
+				}
+				Control::Skip { problem, obstacle } => {
 					let f = self.asked.pop_front().ok_or(Reason::Protocol)?;
 					if let Some(reason) = problem {
 						self.report.problem(Problem {
 							path: f.entry.path,
 							reason,
+							obstacle,
 						});
 					}
 				}
@@ -488,28 +584,41 @@ impl Reader<'_> {
 		Ok(())
 	}
 
-	fn file(&mut self, mut f: Found, from: u64, tail: &str) -> Result<(), Reason> {
-		self.report.status.current.clone_from(&f.entry.path);
-		// `Err(())`: it could not be read. The receiver takes the announced size or an end.
-		let ok = match open(&f.path) {
-			Ok((file, m)) if same(&f.entry, &m) => self.data(file, &f.entry, from, tail)?,
+	fn file(&mut self, w: Wanted) -> Result<(), Reason> {
+		self.report.status.current.clone_from(&w.found.entry.path);
+		let begin = Control::Begin {
+			from: 0,
+			compare: 0,
+		};
+		let end = match open(&w.found.path) {
+			Ok((file, m)) if same(&w.found.entry, &m) => self.data(file, &w)?,
 			Ok(_) => {
-				self.port.control(Control::Begin { from: 0 })?;
-				None
+				self.port.control(begin)?;
+				Sent::Changed
 			}
 			Err(_) => {
-				self.port.control(Control::Begin { from: 0 })?;
-				self.port.control(Control::End { ok: false })?;
-				return self.problem(f.entry.path, Reason::Unreadable);
+				self.port.control(begin)?;
+				Sent::Failed
 			}
 		};
 		self.port.control(Control::End {
-			ok: ok == Some(true),
+			ok: matches!(end, Sent::Whole),
+			differs: matches!(end, Sent::Differs(_)),
 		})?;
-		match ok {
-			Some(true) => return Ok(()),
-			Some(false) => return self.problem(f.entry.path, Reason::Unreadable),
-			None => {}
+		let mut f = w.found;
+		match end {
+			Sent::Whole => return Ok(()),
+			Sent::Failed => return self.problem(Problem::new(f.entry.path, Reason::Unreadable)),
+			Sent::Differs(obstacle) => {
+				// The receiver knows, and counts it itself.
+				self.report.problem(Problem {
+					path: f.entry.path,
+					reason: Reason::DiskError,
+					obstacle: Some(obstacle),
+				});
+				return Ok(());
+			}
+			Sent::Changed => {}
 		}
 		// It changed. Announce it again as it is now, a few times.
 		f.tries += 1;
@@ -519,53 +628,95 @@ impl Reader<'_> {
 				self.again.push(f);
 				Ok(())
 			}
-			Ok(_) => self.problem(f.entry.path, Reason::Changed),
-			Err(_) => self.problem(f.entry.path, Reason::Unreadable),
+			Ok(_) => self.problem(Problem::new(f.entry.path, Reason::Changed)),
+			Err(_) => self.problem(Problem::new(f.entry.path, Reason::Unreadable)),
 		}
 	}
 
-	/// Send the bytes. `Some(true)`: all of them; `Some(false)`: a read failed; `None`: the file
-	/// is not what was announced any more.
-	fn data(
-		&mut self,
-		mut file: File,
-		e: &Entry,
-		from: u64,
-		tail: &str,
-	) -> Result<Option<bool>, Reason> {
+	/// The checksum of the next block of the file over there; "" when it could not be read.
+	fn sum(&mut self) -> Result<String, Reason> {
+		loop {
+			if let Some(s) = self.sums.pop_front() {
+				return Ok(s);
+			}
+			self.totals()?;
+			self.answers(Duration::from_millis(250))?;
+		}
+	}
+
+	/// Send the bytes, or of a file to compare those that differ.
+	fn data(&mut self, mut file: File, w: &Wanted) -> Result<Sent, Reason> {
+		let (e, tail) = (&w.found.entry, &w.tail);
 		let mut buf = vec![0u8; PIECE];
-		let mut from = from;
+		let mut from = w.from;
+		let compare = if w.old > 0 {
+			self.compared += 1;
+			self.compared
+		} else {
+			0
+		};
+		self.sums.clear();
+		if e.size <= BLOCK {
+			self.sums.push_back(w.sum.clone());
+		}
 		if from > 0 {
 			// Is what they have really the start of this file? The block before tells.
 			let mut h = Sha256::new();
 			let r = file
 				.seek(SeekFrom::Start(from - BLOCK))
 				.and_then(|_| std::io::copy(&mut (&mut file).take(BLOCK), &mut Hasher(&mut h)));
-			if r.is_err() || hex(&h.finalize()) != tail {
+			if r.is_err() || hex(&h.finalize()) != *tail {
 				from = 0;
 				if file.seek(SeekFrom::Start(0)).is_err() {
-					self.port.control(Control::Begin { from: 0 })?;
-					return Ok(Some(false));
+					self.port.control(Control::Begin { from, compare })?;
+					return Ok(Sent::Failed);
 				}
 			}
 		}
-		self.port.control(Control::Begin { from })?;
+		self.port.control(Control::Begin { from, compare })?;
 		let mut at = from;
 		while at < e.size {
 			let end = (at / BLOCK + 1) * BLOCK;
 			let end = end.min(e.size);
+			if compare > 0 && end <= w.old {
+				let theirs = self.sum()?;
+				let mut whole = Vec::with_capacity((end - at) as usize);
+				match (&mut file).take(end - at).read_to_end(&mut whole) {
+					Ok(n) if n as u64 == end - at => {}
+					Ok(_) => return Ok(Sent::Changed),
+					Err(_) => return Ok(Sent::Failed),
+				}
+				let ours: [u8; 32] = Sha256::digest(&whole).into();
+				if hex(&ours) == theirs {
+					self.port.control(Control::Same {})?;
+				} else if let Some(o) = w.check {
+					return Ok(Sent::Differs(o));
+				} else {
+					for p in whole.chunks(PIECE) {
+						self.port.send(Record::Data(p.to_vec()))?;
+					}
+					self.port.send(Record::Check(ours))?;
+				}
+				at = end;
+				self.totals()?;
+				self.answers(Duration::ZERO)?;
+				continue;
+			}
+			if let Some(o) = w.check {
+				return Ok(Sent::Differs(o));
+			}
 			let mut block = Sha256::new();
 			while at < end {
 				let n = ((end - at) as usize).min(PIECE);
 				match file.read(&mut buf[..n]) {
-					Ok(0) => return Ok(None),
+					Ok(0) => return Ok(Sent::Changed),
 					Ok(n) => {
 						block.update(&buf[..n]);
 						at += n as u64;
 						self.port.send(Record::Data(buf[..n].to_vec()))?;
 					}
 					Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-					Err(_) => return Ok(Some(false)),
+					Err(_) => return Ok(Sent::Failed),
 				}
 			}
 			self.port.send(Record::Check(block.finalize().into()))?;
@@ -573,7 +724,11 @@ impl Reader<'_> {
 			self.answers(Duration::ZERO)?;
 		}
 		let unchanged = file.metadata().is_ok_and(|m| same(e, &m));
-		Ok(unchanged.then_some(true))
+		Ok(if unchanged {
+			Sent::Whole
+		} else {
+			Sent::Changed
+		})
 	}
 }
 

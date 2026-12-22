@@ -26,6 +26,25 @@
 //! }
 //! # }
 //! ```
+//!
+//! A folder that exists at the target becomes `Game (1)`, unless the app can ask:
+//!
+//! ```no_run
+//! # use pulsar_core::transfer::*;
+//! # fn show(id: &str, folders: &[String]) {}
+//! # fn private(p: &std::path::Path) -> bool { true }
+//! # fn both(config: &mut Config, files: Transfers, id: &str) {
+//! // Whoever starts copies:
+//! config.existing = Existing::Ask;
+//! config.on_status = std::sync::Arc::new(|s| match s.question() {
+//!     Some(q) if q.answer_here => show(&s.id, &q.folders),
+//!     _ => {} // `Some`: the other device is being asked
+//! });
+//! files.answer(id, Existing::Update); // or `NewCopy`; `files.cancel(id)` for neither
+//! // A host whose guests may update its folders:
+//! config.overwrite = Some(std::sync::Arc::new(|path| !private(path)));
+//! # }
+//! ```
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +52,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 mod cc;
+mod existing;
 mod legacy;
 mod paths;
 mod pipe;
@@ -40,11 +60,13 @@ mod pump;
 mod receiver;
 mod sender;
 mod store;
+#[cfg(test)]
+mod update_tests;
 mod wire;
 mod work;
 
 pub use pump::{Peer, Transfers};
-pub use store::{discard, forget_peer, stored, sweep, Stored};
+pub use store::{answer, discard, forget_peer, question, stored, sweep, Stored};
 pub use wire::Problem;
 
 /// Why a transfer stands still, ended, or left something out. The ids (snake case) are stable: an
@@ -88,6 +110,61 @@ pub enum Reason {
 	/// An id of a later version.
 	#[serde(other)]
 	Other,
+}
+
+/// What kept a file from being replaced in a folder that is being updated. More may come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Obstacle {
+	/// A link, or a file where a folder belongs, or a folder where a file belongs. It is left as it is.
+	InTheWay,
+	/// The file there is marked read-only.
+	ReadOnly,
+	/// A program there uses the file (Windows).
+	InUse,
+	/// An id of a later version.
+	#[serde(other)]
+	Other,
+}
+
+impl Obstacle {
+	pub fn text(self) -> &'static str {
+		match self {
+			Obstacle::InTheWay => {
+				"A link, or a file or folder of the same name, is in the way. It was left as it is."
+			}
+			Obstacle::ReadOnly => "The existing file is read-only. It was left as it is.",
+			Obstacle::InUse => {
+				"The existing file is in use. Close the program that uses it, then copy the folder again."
+			}
+			Obstacle::Other => "The existing file could not be replaced.",
+		}
+	}
+}
+
+/// What to do when a folder that is copied exists at the target. Single files always get a number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Existing {
+	/// Leave it alone and make `Game (1)`. What versions without this choice do.
+	#[default]
+	NewCopy,
+	/// Bring it up to date: replace what differs, add what is missing, delete nothing.
+	Update,
+	/// Ask whoever started the copy: see [`Status::question`].
+	Ask,
+}
+
+/// A transfer waits because folders it copies exist at the target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Question {
+	/// Their names. Usually one; the answer is for all of them.
+	pub folders: Vec<String>,
+	/// This device started the copy: ask its user, then call [`Transfers::answer`] or
+	/// [`Transfers::cancel`]. `false`: the other device is being asked.
+	pub answer_here: bool,
 }
 
 const REASONS: [Reason; 16] = [
@@ -172,7 +249,8 @@ impl Reason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "reason")]
 pub enum State {
-	/// For the other side, or for a free place among the running transfers.
+	/// For the other side, for a free place among the running transfers, or for an answer (see
+	/// [`Status::question`]).
 	Waiting,
 	Running,
 	/// Can go on: by itself after a reconnect ([`Reason::Disconnected`]), otherwise with
@@ -213,6 +291,18 @@ pub struct Status {
 	pub saved_as: Option<PathBuf>,
 	/// `false` for a file sent to an old peer, which never tells whether it arrived.
 	pub confirmed: bool,
+}
+
+impl Status {
+	/// Set while the transfer waits (in [`State::Waiting`]) for an answer to "make a new copy or
+	/// update the existing folder?". Nothing has been written then, and it waits for as long as it
+	/// takes. The answer is looked up, not part of this value: ask for it when the status comes in.
+	pub fn question(&self) -> Option<Question> {
+		(self.state == State::Waiting)
+			.then(|| work::Asked::get(&self.peer, &self.id))
+			.flatten()
+			.map(|a| a.question)
+	}
 }
 
 pub const PROBLEMS_KEPT: usize = 50;
@@ -267,6 +357,9 @@ pub type Resolve = Arc<dyn Fn(&str) -> Option<Source> + Send + Sync>;
 /// See [`Config::free_space`].
 pub type FreeSpace = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
+/// See [`Config::overwrite`].
+pub type Overwrite = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// `Ok`: the folder to save into (created if missing).
 pub type Accept = Arc<dyn Fn(&Offer) -> Result<PathBuf, Reason> + Send + Sync>;
 
@@ -300,9 +393,22 @@ pub struct Config {
 	/// Unix: the permissions of received files, e.g. `0o755` where everything may be started.
 	/// `None`: the system's default, and the executable bit as the sender has it.
 	pub file_mode: Option<u32>,
+	/// What [`Transfers::send`] and [`Transfers::fetch`] do about a folder that exists at the
+	/// target. Default: a new copy. Set [`Existing::Ask`] once the app shows the question.
+	pub existing: Existing,
+	/// Lets the peer update folders that exist here, and says what may be touched: asked with the
+	/// real path of every file and folder before it is replaced, compared or created. It must
+	/// refuse whatever `accept` and `resolve` would hide (private folders, the app's own files).
+	/// `None` (default): the peer gets a new copy each time and is not asked. A folder this device
+	/// fetches is updated without it; where it is set, it is asked then too.
+	pub overwrite: Option<Overwrite>,
 	/// Tests: called with the length before each write to the target.
 	#[doc(hidden)]
 	pub before_write: Option<Arc<dyn Fn(usize) -> std::io::Result<()> + Send + Sync>>,
+	/// Tests: called before an existing file is replaced.
+	#[doc(hidden)]
+	#[allow(clippy::type_complexity)]
+	pub before_replace: Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>,
 }
 
 impl Config {
@@ -317,6 +423,9 @@ impl Config {
 			parallel: 3,
 			file_mode: None,
 			before_write: None,
+			existing: Existing::default(),
+			overwrite: None,
+			before_replace: None,
 		}
 	}
 }

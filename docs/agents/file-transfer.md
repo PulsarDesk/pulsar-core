@@ -3,7 +3,8 @@
 Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
 Code: `crates/pulsar-core/src/transfer.rs` and `transfer/`. Tests: unit tests next to the code,
-`tests/session_e2e/s6_files.rs` over an impaired network.
+`transfer/update_tests.rs` (sender against receiver, without a network), `tests/session_e2e/`
+`s6_files.rs` and `s7_update.rs` over an impaired network.
 
 Goal: copying a game folder (100 GB, tens of thousands of files) to a PC or a PS5 over Wi-Fi
 works. Lost pieces are sent again, a dropped connection or a restarted app goes on where it
@@ -19,6 +20,7 @@ stopped, and a running stream does not notice.
 | `wire.rs` | datagram frames, and the records inside a pipe |
 | `sender.rs`, `receiver.rs` | read and write files, each transfer on its own thread, connected by bounded queues |
 | `paths.rs` | what a received path may be and what it is called here |
+| `existing.rs` | what is in a folder that is updated: the same file or not, its real name, may it be replaced |
 | `store.rs` | what survives a restart |
 | `legacy.rs` | peers from before this protocol |
 
@@ -56,11 +58,14 @@ Finish                              ->
                                     <-  Complete
 ```
 
+In an update `Want` may carry a file to compare with; see [Updating a folder](#updating-a-folder).
+
 To fetch, the receiver opens the pipe with `Get {id, path}`, and the `Offer` comes back on it. An
 empty path means "go on with your transfer of this id". `Drop {id}` tells the other side to forget
 one that was given up while it did not run. A pipe the peer opens for an id replaces the peer's
 older pipe of that id, and an `Offer` replaces our own `Get` that is still waiting: so both sides may
-go on at the same moment. The side that serves a fetch may go on with it too.
+go on at the same moment. The side that serves a fetch may go on with it too:
+the target and the choice about a folder that exists stay those of the fetch.
 
 **Adding to it.** A new optional JSON field needs `#[serde(default)]`. A new record or frame kind
 is skipped by older versions. Anything they must understand needs a higher `VERSION`, looked at in
@@ -135,8 +140,8 @@ needs something first (`NoSpace`, `NoControl`, ...): `resume` continues those, a
 `Stored::reason` says which it is. A source that is gone for now (an unplugged disk, a share that is
 offline) pauses with `Unreadable`, also in the middle of a copy; it is never taken for an empty
 folder. Links into `/proc` and `/dev/fd` (a file handle) are not stored, as they mean something else
-later. A transfer that is complete needs `accept` again before more comes in under its id. The sender walks the
-tree again, and the receiver skips what it has.
+later. A transfer that is complete needs `accept` again before more comes in under its id, an
+update as well. The sender walks the tree again, and the receiver skips what it has.
 
 After a restart the end of the journal is not trusted, because a power cut can keep the journal
 and lose the data. Partial files are flushed every 64 MiB and files from 4 MiB when complete.
@@ -166,8 +171,8 @@ Everything else becomes one plain local name per level:
   picked link itself is followed.
 - Names that are not UTF-8 are sent readable with a checksum.
 
-**Existing files are never overwritten.** A taken name gets a number: `Game (1)`, `save (1).txt`.
-Taken means what the file system says, so `data` next to `Data` becomes `data (1)` on Windows and
+**A new copy never overwrites anything.** A taken name gets a number: `Game (1)`, `save (1).txt`.
+Single files always do that; a folder only when it is not [updated](#updating-a-folder). Taken means what the file system says, so `data` next to `Data` becomes `data (1)` on Windows and
 both survive. The only file a transfer replaces is one it saved itself, when the source has changed
 since. Limit: when the app dies between giving a file its name and noting it, that one file is
 saved a second time with a number.
@@ -179,6 +184,99 @@ instead (the PS5 needs 0755, and Windows has no bit to send).
 
 A single file the system refuses to take (permissions, a virus scanner) is left out and reported as
 `DiskError`; the rest goes on. On Windows a file that is in use for a moment is tried again.
+
+## Updating a folder
+
+A folder that is sent or fetched exists at the target: whoever started the copy chooses `NewCopy`
+(`Game (1)`), `Update` or `Ask` (`Existing`; `Config::existing` or per call with `send_with` /
+`fetch_with`). The default is `NewCopy`, so an app that has no prompt never gets stuck.
+
+**The question.** `Offer` carries `existing`, the names of the folders at its top and the sender's
+clock. The receiver asks `accept` for the target and looks whether one of these folders is there as
+a real folder that may be updated. If so and the answer is `ask`, nothing is created, not even a
+journal: a sender gets `Exists {folders}`, for a fetch the receiver is the one to ask. The pipe ends
+with reset code 250, so a waiting transfer holds no place, thread or partial file. Both sides show
+`State::Waiting` with `Status::question()`; `answer_here` says who is asked. The starter's job keeps
+it, over a new session and a restart of the app; the free functions `question` and `answer` work
+without a connection. No answer means nothing happens. `resume` asks again, `cancel` on either side
+ends it. An answer or `cancel` given through a `Transfers` whose session is over is stored for the next one.
+At most 64 transfers of a peer wait for its user at once; more get `Busy`. The question is a method and not a field or a new `State` / `Reason`, because the apps build
+`Status` themselves and match those enums completely.
+
+**Who may.** A guest updates folders of the host only when the host's app sets `Config::overwrite`;
+it is asked with the real path of every folder and file before that is compared, created or replaced
+(comparing tells a file's checksum), so it must refuse all that `accept` and `resolve` would hide.
+Without it the guest gets new copies and no question. For a fetch it is optional: the user picked
+the folder. The other side does not widen it: a fetch updates only a folder of the name that was
+asked for, and only folders named in the offer are updated; anything else gets a free name.
+
+**Is it the same file?** Reading 100 GB each time is no option, and size and time alone miss a
+change whose time was put back.
+
+1. Another size: changed.
+2. Same size, same time, and the source's file system saw no change since the file was put here:
+   the same, nothing is read. For the last part the sender tells the *change time* (`Entry::changed`:
+   ctime, on Windows ChangeTime), which no ordinary program can set, corrected by the difference of the two
+   clocks. File systems without it (FAT, exFAT as the source) and senders from before this leave
+   size and time.
+3. Same size and anything else: the contents are compared by SHA-256 per 4 MiB block, each side
+   reading its own disk. Files of one block send their checksum along in `Want`, so tens of
+   thousands of touched files cost no round trip each. When all is the same nothing is written; the
+   file gets the source's time and is known by step 2 the next time.
+
+Times are compared as coarsely as the target keeps them, measured with a probe file (10 ms exFAT,
+2 s FAT). A step over 10 ms counts only together with the change time. What stays unseen: a file
+changed *at the target* with its size and time put back, a source without change times whose time
+was put back, and a clock that was wrong while the first copy was made. The change time at the target
+says when *anything* about the file changed, so two more stay unseen: a source changed with its time put
+back, when somebody later touched the target's file too (`chmod`, a hard link, restoring a backup);
+and folders that never were copies of each other but whose files got the same fixed time from an
+installer or archive (npm: 1985), where a file of the same size differs and the target's is younger.
+
+That the transfer itself saved a file before a break proves nothing: a power cut can bring the old one
+back, and it may have been written to since. It is looked at like any other. And before a file that
+compared equal gets the source's time, size, times and identity must be what they were before the
+first byte was read; else it is read once more, and left (`Changed`) if it differs.
+
+**Parts of large files.** A changed file over 4 MiB is compared the same way: `Begin {compare: n}`,
+then the receiver tells `Sum {of: n}` for the blocks of its old file, 16 ahead, and the sender
+answers each with `Same` or the data. Only blocks at the same offset are found; after an insertion
+near the start everything behind it is sent. The new version is written in full next to the old
+one, unchanged blocks copied locally and checked again, so it needs the file's size as free space
+for a while. The blocks before the first difference are copied when that is found, which can take
+minutes for 100 GB; `Progress` pauses meanwhile.
+
+**Replacing.** The new version is complete, checked and flushed (`sync_data`) under its partial
+name, then renamed over the old one, unless a link or a folder took its place
+during the flush (`InTheWay`). So whatever interrupts it, a power cut included, there is the
+old file or the new one. Unix permissions stay, the executable bit is added if the source has it;
+with `Config::file_mode` replaced files get that mode, like new ones.
+
+| Case | What happens |
+| --- | --- |
+| Only at the target | kept, never deleted, not reported |
+| Dropped, paused, app restarted | goes on as an update without a new question; the partial file is kept |
+| Cancelled | files done so far are new, the others old, the partial one is deleted; updating again finishes it |
+| Disk full | `NoSpace`, old file untouched. The total is not checked in advance, as most of it may be there |
+| Control lost | `NoControl`, as for every transfer; goes on with `resume` |
+| Read-only file | left, reported (`Obstacle::ReadOnly`); not if the content is the same |
+| File in use (Windows) | left, reported (`InUse`), the rest goes on. Looked at before anything is sent, and again when replacing, for up to two seconds. Elsewhere it is replaced; the program keeps the old one open |
+| Link or junction inside | not followed, not replaced, reported (`InTheWay`) with all that belongs below it |
+| File for a folder or the reverse | left, reported (`InTheWay`) |
+| The folder itself is a link or a file | new copy, no question |
+| Refused by `overwrite` | left, reported (`Refused`); the folder itself: new copy, no question |
+| Name differs in case only | on a disk that ignores case it is that file: updated, `overwrite` sees its real name. Otherwise another file |
+| Two source names, one here | folders are merged; the second file gets a number, and keeps it in later updates |
+| Old file written to meanwhile | its unchanged blocks are read twice; a difference leaves it and reports `Changed`. Written to after that: replaced |
+
+Obstacles have the reason `DiskError` and `Problem::obstacle`; `Problem::text()` is the English
+text. The transfer ends as `Done` with these problems, and sending the folder again copies only
+what is left.
+
+**Mixed versions.** The first version of this protocol ignores the new fields: as a receiver it
+makes a new copy, as a sender it is updated from (files whose time differs are sent whole). It is
+never sent `compare`, `Sum` or `Same`. Tested against `dbd0805` itself over a session, once, with a
+harness that is not in the repo.
 
 ## Access
 
