@@ -1,5 +1,5 @@
 //! The host-side virtual wired DualSense: a USB/IP server exporting [`Ds5Device`],
-//! attached to the local USB stack (usbip CLI on Windows, vhci-hcd sysfs on Linux).
+//! attached to the local USB stack (see [`attach`]).
 //!
 //! Ported from ZerkSense5 (MIT, florinp93), `Core/BridgeService.cs` (`PlugIn` /
 //! `Unplug`) and `Core/VirtualDualSense.cs`. Design: `docs/dualsense.md`.
@@ -30,12 +30,12 @@ pub struct VirtualDs5Config {
 	/// (most significant octet first). Keep it stable per client and locally
 	/// administered (see [`local_mac`]): `hid-playstation` rejects duplicate MACs.
 	pub mac: [u8; 6],
-	/// The usbip tool; `None` searches the default locations (Windows) or uses vhci-hcd's
-	/// sysfs files directly (Linux, no CLI needed).
+	/// Use this usbip tool; `None` picks the best way ([`attach::method`]): the driver itself
+	/// on Windows, vhci-hcd's sysfs files on Linux.
 	pub usbip_exe: Option<PathBuf>,
 	/// Haptics gain before quantising to s8 (ZerkSense allows 1.0..=2.0).
 	pub haptics_gain: f32,
-	/// Plug the device in (Windows: admin; Linux: root or the `pulsar-vhci` group).
+	/// Plug the device in (Linux: root or the `pulsar-vhci` group).
 	/// Off = server only, for tests or when an outside helper attaches.
 	pub attach: bool,
 }
@@ -128,14 +128,14 @@ impl VirtualDs5 {
 		};
 		pad.set_input(&idle_input());
 		if let Some(method) = method {
-			let a = attach::attach_with(&method, pad.server.port())?;
 			// Only usbip-win2 leaves state behind a dead process (re-attach attempts);
-			// Linux vhci-hcd unplugs by itself when the server socket dies.
+			// Linux vhci-hcd unplugs by itself when the server socket dies. Recorded before the
+			// plug-in, so a crash in the middle of it is cleaned up too; the cleanup finds the
+			// device by our TCP port.
 			if cfg!(windows) {
-				pad._lease =
-					crate::input::pad_cleanup::PadLease::usbip(pad.server.port(), a.vhci_port());
+				pad._lease = crate::input::pad_cleanup::PadLease::usbip(pad.server.port(), None);
 			}
-			pad.attachment = Some(a);
+			pad.attachment = Some(attach::attach_with(&method, pad.server.port())?);
 			tracing::info!(
 				"ds5: virtual wired DualSense plugged in (port {})",
 				pad.port()

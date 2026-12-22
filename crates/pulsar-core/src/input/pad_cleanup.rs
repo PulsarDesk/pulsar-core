@@ -530,17 +530,6 @@ mod win {
 		}
 	}
 
-	/// `(vhci port, server tcp port)` of each 127.0.0.1 import, from `usbip port`.
-	fn usbip_imports(exe: &Path) -> Vec<(u32, u16)> {
-		match attach::port_listing(exe) {
-			Ok(out) => attach::parse_port_targets(&out),
-			Err(e) => {
-				tracing::debug!("pad cleanup: usbip port: {e}");
-				Vec::new()
-			}
-		}
-	}
-
 	/// Rule (b): recorded pads whose creating process is gone.
 	fn reap_dead_owners() {
 		let Some((reap, live)) = with_registry(|reg| {
@@ -556,7 +545,8 @@ mod win {
 			return;
 		}
 		let mut retry = Vec::new();
-		let mut usbip: Option<(PathBuf, Vec<(u32, u16)>)> = None;
+		// The way to the driver and what it has imported, asked once.
+		let mut usbip: Option<(attach::Method, Vec<(u32, u16)>)> = None;
 		for rec in reap {
 			match &rec {
 				PadRecord::Duo { instance_id, owner } => {
@@ -574,24 +564,32 @@ mod win {
 				PadRecord::Usbip {
 					tcp_port, owner, ..
 				} => {
-					let Ok(exe) = attach::locate(None) else {
+					if usbip.is_none() {
+						let Ok(method) = attach::method(None) else {
+							// No driver: nothing can still be plugged in.
+							continue;
+						};
+						match attach::local_imports(&method) {
+							Ok(i) => usbip = Some((method, i)),
+							Err(e) => {
+								tracing::warn!("pad cleanup: {e}");
+								retry.push(rec.clone());
+								continue;
+							}
+						}
+					}
+					let Some((method, imports)) = &usbip else {
 						continue;
 					};
-					let imports = &usbip
-						.get_or_insert_with(|| {
-							let i = usbip_imports(&exe);
-							(exe.clone(), i)
-						})
-						.1;
 					let plan = usbip_reap(&rec, &live, imports);
 					tracing::info!(tcp_port, pid = owner.pid, plan = ?plan, "pad cleanup: USB/IP pad of a Pulsar that is gone");
 					if let Some(p) = plan.detach {
-						if !attach::detach_port(&exe, p) {
+						if !attach::unplug(method, p) {
 							retry.push(rec.clone());
 						}
 					}
 					if plan.stop_reattach {
-						attach::stop_attach_attempts(&exe, *tcp_port);
+						attach::stop_attempts(method, *tcp_port);
 					}
 				}
 			}
@@ -625,7 +623,7 @@ mod win {
 	}
 
 	/// At host start: remove orphaned Duo HID devices and every recorded pad whose owner is
-	/// gone. Blocking (SetupAPI, maybe `usbip`); run it off the UI/async threads.
+	/// gone. Blocking (SetupAPI, the usbip driver); run it off the UI/async threads.
 	pub fn startup() {
 		*last_sweep().lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 		sweep("host start");

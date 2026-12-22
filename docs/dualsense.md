@@ -72,11 +72,12 @@ ds5::Pad (hidapi owner)                  Windows/Linux USB stack
 ### Host: `VirtualDs5` (pulsar-core `input/ds5/virtual_*`)
 
 - A minimal **USB/IP 1.1.1 server** on 127.0.0.1 (configurable port; usbipd-win commonly
-  owns 3240, so default to an ephemeral port and pass `--tcp-port`). It exposes one
+  owns 3240, so default to an ephemeral port). It exposes one
   emulated DualSense: device/config descriptors, the HID interface (interrupt IN/OUT), UAC1
   control + isochronous speaker OUT (48 kHz, 4ch, s16) + mic IN.
-- Attach: Windows `usbip.exe attach -r 127.0.0.1 -b <busid>` (usbip-win2). Linux writes
-  `vhci-hcd`'s sysfs `attach` file in-process, with no CLI (`input/ds5/vhci.rs`, see "Linux").
+- Attach: Windows asks usbip-win2's driver directly (`input/ds5/vhci_win.rs`, see "Windows:
+  attach without `usbip.exe`"). Linux writes `vhci-hcd`'s sysfs `attach` file in-process, with
+  no CLI (`input/ds5/vhci.rs`, see "Linux").
 - Feature report 0x09 (pairing info) returns a **locally administered** MAC so Steam /
   GameInput don't mistake the virtual pad for the cabled twin of a BT pad and drop the BT
   link (Windows error 1167; documented by ds5-bt-haptics/ZerkSense5).
@@ -129,8 +130,9 @@ per process) and at most every 30 s before a pad is created (`before_create()` i
   (Duo ROOT instance id, or USB/IP server + vhci port; creator pid + process start time; owner
   Administrators, SYSTEM + Administrators only, exclusive open as the lock). A record whose
   creator is gone (or whose pid now belongs to a newer process) is acted on: Duo → `DIF_REMOVE`
-  of the ROOT devnode (only ids matching `ROOT\…&DUOCONTROLLER&…`); USB/IP → `usbip detach -p`
-  if the port still imports that server, then `usbip attach --stop`. The pad's `PadLease`
+  of the ROOT devnode (only ids matching `ROOT\…&DUOCONTROLLER&…`); USB/IP → unplug
+  if a vhci port still imports that server, then cancel its re-attach attempts. The record is
+  written before the plug-in, so a crash in the middle of one is covered. The pad's `PadLease`
   removes its record after the pad unplugged itself.
 - Duo's DLL doesn't say which devnode it made: the ROOT id is the only new, untaken Duo ROOT
   devnode within 6 s of `CreateController` (DualSense: the parent found for its section). Two
@@ -266,14 +268,44 @@ so it keeps working while no session is up.
 
 ## Install
 
-- Windows: bundle the usbip-win2 installer (x64 and ARM64, per arch) next to ViGEmBus in
-  `scripts/fetch-drivers.mjs` + NSIS (silent `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`; no
-  reboot was needed on the test PC). Optional HidHide is **not** bundled in v1: the
+- Windows: the desktop app ships usbip-win2's two driver packages (x64 or ARM64) and installs
+  them itself; desktop `docs/agents/windows-drivers.md`. Optional HidHide is **not** bundled in v1: the
   client-side real pad lives on the client, and for local bridge mode we can hide it
   later. Games may see two pads in local bridge mode until then (doc + toggle).
 - Linux: the .deb/.rpm load `vhci-hcd`, create a `pulsar-vhci` group for the host's attach
   and ship a `uaccess` hidraw rule for the client. Details: "Linux" below.
 - macOS client: nothing to install.
+
+## Windows: attach without `usbip.exe`
+
+usbip-win2's two drivers are the whole USB/IP client; its command line tool only sends four
+control codes to `GUID_DEVINTERFACE_USBIP_VHCI`. `input/ds5/vhci_win.rs` sends them itself: list,
+plug in (`PLUGIN_HARDWARE_ONCE` with 127.0.0.1, our port, `1-1`), unplug, cancel re-attach
+attempts. No elevation is needed; the device's ACL lets everyone in.
+
+- **Versions.** The codes stay, the structures change in almost every release. We know one
+  layout, 0.9.8.1, checked against `include/usbip/vhci.h` of that tag. The driver compares the
+  size field before it does anything, so `probe()` lists the devices with our size: accepted =
+  use it, `USBIP_ERROR_ABI` = another version, and `attach::method` falls back to the installed
+  `usbip.exe`, which matches its own driver. Neither = a clear error and no DualSense offered.
+  A new driver version needs new constants here and in the desktop app's driver files, in the
+  same release.
+- **Two controllers** (the official installer adds a second one next to Pulsar's) are fine for
+  us: the first that answers is used. The official tool refuses to work with two.
+- **Never hang.** Calls are overlapped with a limit (5 s queries, 15 s plug in, 10 s unplug),
+  then cancelled; a call that does not even come back from that is abandoned with its buffers.
+  A plug-in that fails is undone: unplug whatever imports our port, cancel attempts. The CLI is
+  killed after 20 s.
+- **Never "all".** Port 0 or below and an empty location mean "every device" to the driver;
+  `plugout_request` / `stop_request` refuse them.
+- **Low latency receive mode** (`wsk_events`) is on: the default mode has a confirmed
+  bluescreen 0x4E in 0.9.8.1 (upstream #209). `PULSAR_USBIP_RECEIVE=zero-copy` compares.
+- **Frame numbers.** Iso replies carry milliseconds since boot, the clock usbip-win2's filter
+  driver answers `QueryBusTime` with. They carried milliseconds since our server started, the
+  likely cause of silent microphone recordings (upstream #200).
+
+Not proven on hardware yet: the plug-in itself through this path, low latency, the frame number.
+`cargo run -p pulsar-core --example usbip_check -- check` tests it without a real controller.
 
 ## Linux
 
@@ -410,7 +442,7 @@ its MPL notice per file; MPL-2.0 files are GPL-compatible. No Sony SDK code or f
 5. Host integration (`EmulationTarget::Ds5`, slot → `VirtualDs5`, the default-device guard).
 6. Client integration (`ds5::Pad`, the SDL ownership hand-off, USB/BT output paths,
    auto-degrade, settings UI in Turkish).
-7. Installer: usbip-win2 per arch; Linux module/udev/helper.
+7. Installer: usbip-win2 drivers per arch; Linux module/udev/helper.
 8. Maintainer test in a real session (Windows host + this PC / Pi client), then push.
 
 ## Lessons from the first real session (2026-11-11)
