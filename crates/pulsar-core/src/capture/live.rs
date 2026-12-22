@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use super::{force_key_unit, missing_elements, parse_pipeline, Backend, WaylandCapture};
+use super::{au, force_key_unit, missing_elements, parse_pipeline, AccessUnitFn, Backend, WaylandCapture};
 use crate::pipeline::gst::EncodeTimer;
 
 /// Called about once a second with the smoothed per-frame encode time (ms), from a GStreamer
@@ -90,6 +90,19 @@ pub fn start_pipeline(
 	on_encode_ms: Option<EncodeMsFn>,
 	first_frame_within: std::time::Duration,
 ) -> Result<WaylandCapture, StartError> {
+	start_pipeline_with_au(desc, on_encode_ms, first_frame_within, None)
+}
+
+/// [`start_pipeline`] for a description that may put out bare access units instead of RTP
+/// (`pipeline::gst::needs_packetizer`, AV1): `on_au` gets each one. Such a description without
+/// a handler fails with [`StartError::Failed`]; it has no `gst-launch` fallback either, nobody
+/// would packetize the child's output.
+pub fn start_pipeline_with_au(
+	desc: &str,
+	on_encode_ms: Option<EncodeMsFn>,
+	first_frame_within: std::time::Duration,
+	on_au: Option<AccessUnitFn>,
+) -> Result<WaylandCapture, StartError> {
 	gst::init().map_err(|e| StartError::Unavailable(format!("init failed: {e}")))?;
 	let missing = missing_elements(desc);
 	if !missing.is_empty() {
@@ -100,6 +113,7 @@ pub fn start_pipeline(
 		// No encoder to drive or meter: nothing here a `gst-launch` child can't do.
 		return Err(StartError::Unavailable(format!("no `{}` encoder element", super::ENCODER_NAME)));
 	};
+	au::attach(&pipeline, on_au).map_err(StartError::Failed)?;
 	let encoded = Arc::new(AtomicU64::new(0));
 	// The meter goes on before PLAYING so the very first frame is counted.
 	if !attach_meter(&enc, encoded.clone(), on_encode_ms) {
@@ -261,6 +275,76 @@ fn spawn_watch_thread(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::pipeline::gst::{ENCODER_INPUT_CAPS, AU_SINK_NAME};
+
+	/// The parts of a low-overhead OBU stream: (type, has a size field) of each OBU.
+	fn obus(mut d: &[u8]) -> Vec<(u8, bool)> {
+		let mut out = Vec::new();
+		while let Some(&h) = d.first() {
+			let sized = h & 2 != 0;
+			out.push((h >> 3 & 15, sized));
+			if !sized {
+				break;
+			}
+			let mut p = 1 + usize::from(h & 4 != 0);
+			let (mut len, mut shift) = (0usize, 0);
+			loop {
+				let b = d[p];
+				p += 1;
+				len |= usize::from(b & 0x7f) << shift;
+				shift += 7;
+				if b & 0x80 == 0 {
+					break;
+				}
+			}
+			d = &d[p + len..];
+		}
+		out
+	}
+
+	/// The AV1 path with a software encoder standing in for `vaav1enc` / `nvav1enc` (same output
+	/// caps): the handler gets whole temporal units whose OBUs keep their size fields, a forced
+	/// keyframe arrives with its sequence header, and no handler = a refused start.
+	/// Needs GStreamer with av1enc (libaom); skips when it isn't there.
+	#[test]
+	fn av1_access_units_reach_the_handler() {
+		if gst::init().is_err() || gst::ElementFactory::find("av1enc").is_none() {
+			eprintln!("skipped: no GStreamer / av1enc");
+			return;
+		}
+		let desc = format!(
+			"videotestsrc is-live=true ! video/x-raw,width=320,height=180,framerate=30/1 \
+			 ! videoconvert ! video/x-raw,format=I420 \
+			 ! av1enc name=venc usage-profile=realtime cpu-used=10 lag-in-frames=0 keyframe-max-dist=1000 \
+			 ! video/x-av1,stream-format=obu-stream,alignment=tu \
+			 ! fakesink name={AU_SINK_NAME} sync=false signal-handoffs=true"
+		);
+		let within = std::time::Duration::from_secs(5);
+		let err = start_pipeline(&desc, None, within).err().expect("no handler");
+		assert!(matches!(err, StartError::Failed(_)), "{err}");
+
+		type Got = Vec<(Vec<(u8, bool)>, u32, bool)>;
+		let got: Arc<Mutex<Got>> = Arc::default();
+		let g = got.clone();
+		let on_au: AccessUnitFn = Arc::new(move |au| {
+			g.lock().unwrap().push((obus(au.data), au.rtp_ts_90k(), au.key));
+		});
+		let cap = start_pipeline_with_au(&desc, None, within, Some(on_au)).expect("pipeline starts");
+		std::thread::sleep(std::time::Duration::from_millis(1000));
+		assert!(cap.request_keyframe());
+		std::thread::sleep(std::time::Duration::from_millis(1000));
+		assert!(cap.is_alive());
+		drop(cap);
+		let got = got.lock().unwrap();
+		assert!(got.len() > 20, "{} units", got.len());
+		assert!(got.iter().all(|(o, ..)| o.iter().all(|&(_, sized)| sized)), "an OBU without its size");
+		let is_key = |o: &[(u8, bool)]| o.iter().any(|&(t, _)| t == 1);
+		assert!(got[0].2 && is_key(&got[0].0), "opens on a keyframe");
+		assert_eq!(got.iter().skip(1).filter(|(o, _, key)| *key && is_key(o)).count(), 1, "the forced keyframe");
+		// 30 fps on the 90 kHz clock.
+		let step = got[10].1.wrapping_sub(got[9].1);
+		assert!((2900..=3100).contains(&step), "{step}");
+	}
 
 	/// A videotestsrc → x264enc pipeline through the portal-less path: frames are counted, the
 	/// meter reports, a live bitrate change + keyframe request are accepted, stop is clean.
@@ -280,7 +364,7 @@ mod tests {
 		.unwrap();
 		let desc = format!(
 			"videotestsrc is-live=true ! video/x-raw,width=320,height=180,framerate=30/1 \
-			 ! videoconvert ! video/x-raw,format=I420 ! {frag} ! fakesink sync=false"
+			 ! videoconvert ! {ENCODER_INPUT_CAPS} ! {frag} ! fakesink sync=false"
 		);
 		let reports = Arc::new(AtomicU64::new(0));
 		let r = reports.clone();
@@ -338,7 +422,7 @@ mod tests {
 		.unwrap();
 		let desc = format!(
 			"videotestsrc is-live=true ! video/x-raw,width=320,height=180,framerate=30/1 \
-			 ! valve drop=true ! videoconvert ! video/x-raw,format=I420 ! {frag} ! fakesink sync=false"
+			 ! valve drop=true ! videoconvert ! {ENCODER_INPUT_CAPS} ! {frag} ! fakesink sync=false"
 		);
 		let t0 = std::time::Instant::now();
 		let err = start_pipeline(&desc, None, std::time::Duration::from_millis(600))

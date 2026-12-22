@@ -30,10 +30,12 @@
 
 #![cfg(target_os = "linux")]
 
+mod au;
 mod frames;
 mod live;
+pub use au::{AccessUnit, AccessUnitFn};
 pub use frames::{FrameEncoder, FrameEncoderFactory, RawFrame};
-pub use live::{start_pipeline, EncodeMsFn, StartError};
+pub use live::{start_pipeline, start_pipeline_with_au, EncodeMsFn, StartError};
 use crate::pipeline::gst::WaylandConvert;
 
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -342,6 +344,25 @@ pub async fn start_full(
 	source: Source,
 	frames: Option<FrameEncoderFactory>,
 ) -> anyhow::Result<(WaylandCapture, Option<String>)> {
+	start_full_with_au(ip, port, encoder_fragment, restore_token, system_gst, source, frames, None).await
+}
+
+/// [`start_full`] for an encoder fragment that may put out bare access units instead of RTP
+/// (`pipeline::gst::needs_packetizer`, AV1): `on_au` gets each one and the app sends them, `ip` /
+/// `port` are then unused. Such a fragment only runs in-process; without a handler, with
+/// `system_gst`, or when the in-process GStreamer lacks an element, this fails (before the
+/// portal dialog opens, unless `frames` may still serve the stream).
+#[allow(clippy::too_many_arguments)]
+pub async fn start_full_with_au(
+	ip: &str,
+	port: u16,
+	encoder_fragment: &str,
+	restore_token: Option<String>,
+	system_gst: bool,
+	source: Source,
+	frames: Option<FrameEncoderFactory>,
+	on_au: Option<AccessUnitFn>,
+) -> anyhow::Result<(WaylandCapture, Option<String>)> {
 	let window = matches!(source, Source::Window { .. });
 	// Fixed output size for a window cast: the window's aspect fitted into `max` once the
 	// portal says how big it is, else the `max` box itself (letterboxed by `add-borders`).
@@ -374,6 +395,12 @@ pub async fn start_full(
 			false
 		}
 	};
+	// Nothing would send this encoder's output. The app's own raw-frame encoder may still run.
+	const NO_AU_PATH: &str = "this encoder puts out bare access units: it needs the in-process GStreamer and a handler for them";
+	let no_au_path = crate::pipeline::gst::needs_packetizer(encoder_fragment) && (!in_process || on_au.is_none());
+	if no_au_path && (window || frames.is_none()) {
+		anyhow::bail!(NO_AU_PATH);
+	}
 	let (mut guard, node_id, pw_fd, token, stream_rect, cast_size) = open_portal(restore_token, window).await?;
 	let size = size_for(cast_size);
 	if window {
@@ -430,6 +457,9 @@ pub async fn start_full(
 			Err(e) => tracing::warn!("raw-frame encoder unavailable, using the gst encoder pipeline: {e}"),
 		}
 	}
+	if no_au_path {
+		anyhow::bail!(NO_AU_PATH);
+	}
 
 	// The PipeWire node can lag the portal reply by a moment: retry the pipeline start a
 	// few times before giving up (each attempt tears its pipeline down cleanly). A GPU
@@ -452,7 +482,7 @@ pub async fn start_full(
 		for &convert in slot {
 			let started = if in_process {
 				let verify = (convert == WaylandConvert::Va).then_some(GPU_CONVERT_VERIFY);
-				run_pipeline(&desc(pw_fd.as_raw_fd(), convert), verify)
+				run_pipeline(&desc(pw_fd.as_raw_fd(), convert), verify, on_au.clone())
 					.await
 					.map(|(pipeline, venc)| Backend::InProcess { pipeline, venc })
 			} else {
@@ -531,7 +561,8 @@ pub fn self_check(encoder_fragment: &str) -> Result<(), String> {
 	}
 	let desc = format!(
 		"videotestsrc num-buffers=30 ! video/x-raw,width=640,height=360,framerate=30/1 \
-		 ! videoconvert ! video/x-raw,format=NV12,colorimetry=bt709 ! {encoder_fragment} ! fakesink sync=false"
+		 ! videoconvert ! {} ! {encoder_fragment} ! fakesink sync=false",
+		crate::pipeline::gst::ENCODER_INPUT_CAPS
 	);
 	let pipeline = gst::parse::launch(&desc)
 		.map_err(|e| format!("parse: {e}"))?
@@ -929,8 +960,10 @@ fn bus_error(pipeline: &gst::Pipeline) -> Option<String> {
 async fn run_pipeline(
 	desc: &str,
 	verify: Option<std::time::Duration>,
+	on_au: Option<AccessUnitFn>,
 ) -> Result<(gst::Pipeline, Option<gst::Element>), WaylandStartError> {
 	let (pipeline, venc) = parse_pipeline(desc).map_err(WaylandStartError::broken)?;
+	au::attach(&pipeline, on_au).map_err(|e| WaylandStartError::broken(anyhow::anyhow!(e)))?;
 	let first_buffer = Arc::new(AtomicBool::new(false));
 	if verify.is_some() {
 		let Some(pad) = venc.as_ref().and_then(|e| e.static_pad("sink")) else {
@@ -987,7 +1020,7 @@ fn parse_pipeline(desc: &str) -> anyhow::Result<(gst::Pipeline, Option<gst::Elem
 
 /// Change a gst encoder's target bitrate live. Handles the property vocabulary of the
 /// elements `pipeline::gst::encoder_fragment` can emit: `bitrate` in kbit/s on x264enc /
-/// vaapih26xenc / vah26xenc / nvh26xenc, `bps` in bit/s on the Rockchip mpp encoders (which
+/// vaapih26xenc / the `va` and NVENC encoders, `bps` in bit/s on the Rockchip mpp encoders (which
 /// apply a changed property on their next frame). `false` when the element has neither.
 fn set_encoder_bitrate(enc: &gst::Element, kbps: u32) -> bool {
 	if enc.find_property("bitrate").is_some() {
