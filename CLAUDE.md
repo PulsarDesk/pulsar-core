@@ -10,6 +10,7 @@ This file is the **index**. Read the topic file before working in its area:
 | --- | --- | --- |
 | Workspace + modules | [docs/agents/modules.md](docs/agents/modules.md) | any module (`adapt`, `connection`, `crypto`, `config`, `input`, `pipeline`, `capture`, `audio`, `discovery`, `service`) or the vendored `vigem-client` |
 | Status / next task | [docs/agents/status.md](docs/agents/status.md) | the streaming path — adaptive streaming shipped, awaiting a real test |
+| File transfer design | [docs/agents/file-transfer.md](docs/agents/file-transfer.md) | `src/transfer/`, `TAG_XFER`, received paths, resume |
 | Adaptive streaming design | [docs/adaptive-streaming.md](docs/adaptive-streaming.md) | `src/adapt/`, FEC, loss recovery, rate control |
 
 ## Must-know rules

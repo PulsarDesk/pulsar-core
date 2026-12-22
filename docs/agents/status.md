@@ -2,6 +2,14 @@
 
 Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
+## File transfer — branch `feat/file-transfer`, LOCAL, no app uses it yet (2026-12-22)
+
+`transfer/`, design in [file-transfer.md](file-transfer.md). Unit and session_e2e tests pass on
+Linux; Windows, macOS, Android and iOS are type-checked only; the PS5 target was not compiled.
+Next: the apps (hand `Transfers` to `DataHandlers::transfers`, feed it in the client loops, replace
+their own reassembly), then a real folder over Wi-Fi. Open: whether large copies may use the
+official relay.
+
 ## Pen + multi-touch — branch `parity/pen-touch`, LOCAL, untested on hardware
 
 `input/pen_touch/` (see [modules.md](modules.md)): `InputEvent::Pen` / `InputEvent::Touch`,

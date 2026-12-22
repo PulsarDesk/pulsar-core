@@ -34,6 +34,9 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   `Controller::client_decoder_sheds` (one fps rung down at the same size, the rung it left
   retried after `POINT_RETRY_WINDOWS`, doubling); `client_decode_bound` (decode time) stays the
   ladder-on path. `RepairTracker::reset_stream` = a client re-request rebuilt the encoder.
+- `transfer/` — **file transfer** shared by all apps: repaired, resumable, paced below the stream;
+  old peers by the old messages. Design in [file-transfer.md](file-transfer.md). `SessionSender::link`
+  and `LinkStamps::media` in `connection/` exist for it.
 - `connection/` — `Node`: register → relay-assigned stable 9-digit ID → P2P
   hole-punch → relay fallback; encrypted `Session`. Punching: opening burst + retransmits for
   `PUNCH_TIMEOUT`, then the session starts on the relay while BOTH ends keep punching for
