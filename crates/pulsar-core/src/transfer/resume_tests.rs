@@ -217,9 +217,12 @@ fn everything_at_the_top_is_named() {
 	assert_eq!(x.r.folder, Some(r.dir.join("target")));
 }
 
+/// Name, folder?, time, content, what it holds.
+type Entry = (&'static str, bool, i64, Vec<u8>, Vec<usize>);
+
 /// An app's own files: ids are positions in a list.
 struct Docs {
-	items: Vec<(&'static str, bool, i64, Vec<u8>, Vec<usize>)>,
+	items: Vec<Entry>,
 	/// Sizes are wrong.
 	lies: bool,
 }

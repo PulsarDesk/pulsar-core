@@ -98,8 +98,8 @@ struct Running {
 
 static ENGINES: Mutex<Vec<Running>> = Mutex::new(Vec::new());
 
-/// Hand something to the newest other engine for this peer, if there is one.
-fn hand_over(config: &Config, key: &str, c: Cmd) -> Result<(), Cmd> {
+/// Hand something to the newest other engine for this peer. Returns it if there is none.
+fn hand_over(config: &Config, key: &str, c: Cmd) -> Option<Cmd> {
 	let mut c = c;
 	let g = ENGINES.lock().unwrap();
 	let same = |r: &&Running| r.dir == config.state_dir && r.key == key;
@@ -110,12 +110,12 @@ fn hand_over(config: &Config, key: &str, c: Cmd) -> Result<(), Cmd> {
 		match cmds.send(c) {
 			Ok(()) => {
 				r.wake.notify_one();
-				return Ok(());
+				return None;
 			}
 			Err(e) => c = e.0,
 		}
 	}
-	Err(c)
+	Some(c)
 }
 
 struct Shared {
@@ -660,7 +660,7 @@ impl Pump {
 		}
 		self.unqueue_all(Reason::Disconnected, true);
 		// Another window on the same host goes on with it.
-		let _ = hand_over(&self.config, &self.key, Cmd::Adopt);
+		hand_over(&self.config, &self.key, Cmd::Adopt);
 	}
 
 	/// Tell the app what is unfinished with this peer, and go on with what may. `all`: also with what
@@ -2081,7 +2081,7 @@ fn after_the_end(config: &Config, key: &str, c: Cmd) {
 	if !about_one {
 		return;
 	}
-	let Err(c) = hand_over(config, key, c) else {
+	let Some(c) = hand_over(config, key, c) else {
 		return;
 	};
 	let dir = &config.state_dir;
