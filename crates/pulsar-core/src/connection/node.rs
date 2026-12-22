@@ -3,6 +3,7 @@
 
 use std::sync::Weak;
 
+use super::resend::Backoff;
 use super::*;
 
 /// Mint a random session id constrained to 53 bits.
@@ -515,10 +516,17 @@ impl Node {
 		self.start_port_mapping().await;
 		let mut proof: Option<pulsar_proto::AuthProof> = self.key_only_proof();
 		let mut attempts = 0;
+		{
+			// A late answer to an earlier call (a repeated `Register` gets one each) says
+			// nothing about this one.
+			let mut g = self.inner.lock().await;
+			g.auth_required = None;
+			g.register_error = None;
+		}
 		let id = loop {
 			attempts += 1;
 			self.sock
-				.send_to(&self.register_bytes(proof.take()), self.relay)
+				.send_to(&self.register_bytes(proof.clone()), self.relay)
 				.await?;
 			// Wait for a DEFINITIVE registration outcome, tolerating spurious wakeups. The
 			// relay's `Registered`/`Error` handlers double-notify (`notify_waiters` +
@@ -527,21 +535,26 @@ impl Node {
 			// arrived. Re-wait on any wake that finds no outcome set, bounded by the overall
 			// deadline, so a stale permit can't be misread as a `RelayTimeout`.
 			let deadline = tokio::time::Instant::now() + REGISTER_TIMEOUT;
+			let mut again = Backoff::new(RELAY_RETRY, REGISTER_TIMEOUT);
 			loop {
 				let g = self.inner.lock().await;
 				if g.self_id.is_some() || g.auth_required.is_some() || g.register_error.is_some() {
 					break;
 				}
 				drop(g);
-				let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-				if remaining.is_zero() {
-					return Err(ConnError::RelayTimeout);
-				}
-				if timeout(remaining, self.registered.notified())
-					.await
-					.is_err()
-				{
-					return Err(ConnError::RelayTimeout);
+				let until = again.due().unwrap_or(deadline);
+				if timeout_at(until, self.registered.notified()).await.is_err() {
+					if again.due().is_none() {
+						return Err(ConnError::RelayTimeout);
+					}
+					// No answer: the `Register` or the reply may be lost. A relay takes a second
+					// one as a refresh (same ID, new token; the last `Registered` wins, and a
+					// token gone stale is renewed by the first heartbeat).
+					again.sent();
+					let _ = self
+						.sock
+						.send_to(&self.register_bytes(proof.clone()), self.relay)
+						.await;
 				}
 			}
 
@@ -652,19 +665,31 @@ impl Node {
 		// LAN candidate (same-NAT peers punch our PRIVATE addr too — see
 		// `parse_lan_candidates`).
 		let hello = self.handshake_blob(&our_hs);
-		self.sock
-			.send_to(
-				&encode(&ClientMsg::Connect {
-					id,
-					token,
-					target,
-					session,
-					hello,
-				}),
-				self.relay,
-			)
-			.await?;
-		let rv = timeout(RENDEZVOUS_TIMEOUT, pf.notified()).await;
+		let request = |token| {
+			encode(&ClientMsg::Connect {
+				id,
+				token,
+				target,
+				session,
+				hello: hello.clone(),
+			})
+		};
+		self.sock.send_to(&request(token), self.relay).await?;
+		// Four datagrams make a rendezvous (`Connect`, `Incoming`, `Accept`, `PeerFound`) and any
+		// of them can be lost, so ask again until the answer is in. The relay refreshes the
+		// session record, and the target answers a known session with the same `Accept`.
+		let deadline = tokio::time::Instant::now() + RENDEZVOUS_TIMEOUT;
+		let mut again = Backoff::new(RELAY_RETRY, RENDEZVOUS_TIMEOUT);
+		let rv = loop {
+			let rv = timeout_at(again.due().unwrap_or(deadline), pf.notified()).await;
+			if rv.is_ok() || again.due().is_none() {
+				break rv;
+			}
+			again.sent();
+			// The token may have been renewed meanwhile.
+			let token = self.inner.lock().await.token.unwrap_or(token);
+			let _ = self.sock.send_to(&request(token), self.relay).await;
+		};
 		// The waiter is only needed during rendezvous — remove it on every path so the
 		// `peer_found` map doesn't grow one stale `Arc<Notify>` per connect, forever.
 		{
@@ -756,6 +781,7 @@ impl Node {
 			data_rx,
 			rate_cap_kbps,
 			pake_client: None,
+			resend: Default::default(),
 		};
 		// On failure the dropped `Session` cleans the state up.
 		self.pq_client(session).await?;
@@ -885,6 +911,7 @@ impl Node {
 			data_rx,
 			rate_cap_kbps: 0, // direct/typed-IP path: no relay, no cap
 			pake_client: None,
+			resend: Default::default(),
 		};
 		self.pq_client(session).await?;
 		Ok(s)

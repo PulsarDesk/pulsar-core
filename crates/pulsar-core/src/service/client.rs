@@ -179,12 +179,18 @@ pub fn decode_windows(bytes: &[u8]) -> Option<Vec<WindowInfo>> {
 
 /// Client: ask the peer to launch a game by id.
 pub async fn request_launch(session: &mut Session, id: &str) -> Result<(), ConnError> {
+	session.resend.launched();
 	session.send(&enc(&Msg::Launch(id.to_string()))).await
 }
 
-/// Client: ask the host to start streaming video to us.
+/// Client: ask the host to start streaming video to us. The request is one datagram, so
+/// [`Session::recv`] repeats it until the host's `Ok` or its first video / audio packet arrives
+/// (never after: a copy could restart a capture that is still starting). A re-request during a
+/// running stream therefore counts as answered by that stream, and is in effect sent once.
 pub async fn request_stream(session: &mut Session, req: &StreamReq) -> Result<(), ConnError> {
-	session.send(&enc(&Msg::StartStream(req.clone()))).await
+	let msg = enc(&Msg::StartStream(req.clone()));
+	session.resend.until_stream(msg.clone());
+	session.send(&msg).await
 }
 
 /// Client: send one control event (mouse / keyboard / controller) to the host.

@@ -34,7 +34,7 @@ const ID_HOST: &[u8] = b"pulsar-auth-host";
 const SLOT_OTP: u8 = 0;
 const SLOT_FIXED: u8 = 1;
 /// How long the host waits for the client's confirmation after its reply.
-const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Normalise a one-time password the way it is compared: dashes dropped, lowercase. The
 /// OTP is shown as `uk66-379t` (lowercase alphabet, fixed dash), so this adds no valid
@@ -47,7 +47,7 @@ pub fn norm_otp(s: &str) -> String {
 }
 
 /// A client's PAKE offer (opaque; check it with `AuthAttempt::verify`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
 	otp: Vec<u8>,
 	fixed: Vec<u8>,
@@ -230,14 +230,19 @@ pub(super) fn client_start(session: &mut Session, password: &str) -> Msg {
 /// Client: answer the host's `AuthPakeReply` with a confirmation. A reply without a
 /// pending attempt (stale/duplicate) is ignored.
 pub(crate) async fn client_on_reply(session: &mut Session, reply: Reply) -> Result<(), ConnError> {
-	let Some(p) = session.pake_client.take() else {
-		return Ok(());
-	};
 	let Some(binding) = session.channel_binding().await else {
 		return Err(ConnError::SessionClosed);
 	};
-	let confirm = client_confirm(p, reply, &binding);
-	session.send(&enc(&Msg::AuthPakeConfirm(confirm))).await
+	let Some(p) = session.pake_client.take() else {
+		return Ok(());
+	};
+	let confirm = enc(&Msg::AuthPakeConfirm(client_confirm(p, reply, &binding)));
+	// Until the verdict, repeat the confirmation. The empty probe behind it covers a lost verdict:
+	// a host that has decided ignores the confirmation and answers the probe with its verdict.
+	session
+		.resend
+		.until_verdict(vec![confirm.clone(), PROBE_BYTES.to_vec()]);
+	session.send(&confirm).await
 }
 
 /// Host: run the PAKE against the host's credentials (`otp` = the live one-time
@@ -252,18 +257,21 @@ pub(crate) async fn host_verify(
 	let Some(binding) = session.channel_binding().await else {
 		return Credential::None;
 	};
+	session.resend.last_offer = Some(offer.clone());
 	let (reply, keys) = host_reply(offer, otp, fixed, &binding);
-	if session
-		.send(&enc(&Msg::AuthPakeReply(reply)))
-		.await
-		.is_err()
-	{
+	let reply = enc(&Msg::AuthPakeReply(reply));
+	if session.send(&reply).await.is_err() {
 		return Credential::None;
 	}
 	let wait = async {
 		for _ in 0..MAX_WAIT_MSGS {
 			match session.recv().await.as_deref().and_then(dec) {
 				Some(Msg::AuthPakeConfirm(c)) => return Some(c),
+				// A copy of the offer: our reply was lost. The same reply again gives nothing
+				// away; a new one would not fit the client's state.
+				Some(Msg::AuthPake(o)) if session.resend.last_offer.as_ref() == Some(&o) => {
+					let _ = session.send(&reply).await;
+				}
 				Some(_) => continue, // keepalive etc.
 				None => return None,
 			}

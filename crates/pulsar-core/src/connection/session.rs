@@ -17,6 +17,8 @@ pub struct Session {
 	/// Client-side PAKE state between sending `AuthPake` and the host's reply (see
 	/// `service::pake`). `None` outside a password attempt.
 	pub(crate) pake_client: Option<crate::service::pake::ClientPending>,
+	/// The request that is repeated until it is answered (see `resend`).
+	pub(crate) resend: super::resend::Resend,
 }
 
 impl Drop for Session {
@@ -64,16 +66,34 @@ impl Session {
 		}
 	}
 
-	/// Receive the next decrypted inbound payload.
+	/// Receive the next decrypted inbound payload. While a request is unanswered this also
+	/// repeats it (see `resend`). Cancel-safe.
 	pub async fn recv(&mut self) -> Option<Vec<u8>> {
-		self.data_rx.recv().await
+		loop {
+			let got = match self.resend.due() {
+				None => self.data_rx.recv().await,
+				Some(due) => match tokio::time::timeout_at(due, self.data_rx.recv()).await {
+					Ok(got) => got,
+					Err(_) => {
+						for m in self.resend.take_due() {
+							let _ = self.send(&m).await;
+						}
+						continue;
+					}
+				},
+			};
+			if let Some(b) = &got {
+				self.resend.on_inbound(b);
+			}
+			return got;
+		}
 	}
 
 	/// Non-blocking receive of an already-queued inbound payload, or `None` if the
 	/// queue is momentarily empty. Lets a reader drain a burst backlog (and drop
 	/// stale frames) instead of decoding a FIFO queue at real-time speed forever.
 	pub fn try_recv(&mut self) -> Option<Vec<u8>> {
-		self.data_rx.try_recv().ok()
+		self.data_rx.try_recv().ok().inspect(|b| self.resend.on_inbound(b))
 	}
 
 	/// The `Auto` path comparison's best round-trip per path in ms — `(direct, relay)`,

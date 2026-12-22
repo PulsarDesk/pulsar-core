@@ -1,5 +1,5 @@
 //! Minimal reproductions of known problems. Each test states the behaviour we want, so it fails
-//! until the problem is fixed; then drop its `#[ignore]`.
+//! until the problem is fixed; then drop its `#[ignore]`. Those without one are fixed.
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -17,9 +17,8 @@ use crate::host::Policy;
 use crate::world::{End, Link};
 use crate::{secs, until, Pair, SOON};
 
-/// `Node::connect_pinned` sends `Connect` once and waits 3 s.
+/// `Node::connect_pinned` used to send `Connect` once and wait 3 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known issue: the rendezvous request is never re-sent"]
 async fn one_lost_datagram_must_not_fail_a_connect() {
 	let p = Pair::new(60, NetworkMode::Auto).await;
 	let _host = p.host(Policy::unattended());
@@ -30,9 +29,8 @@ async fn one_lost_datagram_must_not_fail_a_connect() {
 	assert!(r.is_ok(), "{:?}", r.err());
 }
 
-/// `Node::register` sends `Register` once per step and waits 3 s.
+/// `Node::register` used to send `Register` once per step and wait 3 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known issue: the registration is never re-sent"]
 async fn one_lost_datagram_must_not_fail_a_registration() {
 	let p = Pair::new(61, NetworkMode::Auto).await;
 	let (node, end) = p
@@ -44,9 +42,8 @@ async fn one_lost_datagram_must_not_fail_a_registration() {
 	assert!(r.is_ok(), "{:?}", r.err());
 }
 
-/// The password exchange has no re-send either: a short outage parks both ends.
+/// The password exchange had no re-send either: a short outage parked both ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known issue: a lost password message is never re-sent"]
 async fn a_short_outage_must_not_hang_the_password_check() {
 	let p = Pair::new(62, NetworkMode::RelayOnly).await;
 	let _host = p.host(Policy::password("sezam"));
@@ -61,9 +58,8 @@ async fn a_short_outage_must_not_hang_the_password_check() {
 	assert_eq!(r.expect("a verdict").unwrap(), AuthOutcome::Accepted);
 }
 
-/// `StartStream` is one datagram, and the host's `Ok` to it is not awaited.
+/// `StartStream` is one datagram; it used to be sent once, whatever came back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known issue: a lost stream request is never re-sent"]
 async fn a_lost_stream_request_must_not_leave_a_black_screen() {
 	let p = Pair::new(63, NetworkMode::RelayOnly).await;
 	let _host = p.host(Policy::unattended());

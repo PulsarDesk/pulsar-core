@@ -136,9 +136,25 @@ fn enc(m: &Msg) -> Vec<u8> {
 	serde_json::to_vec(m).expect("service messages serialize")
 }
 
+/// [`Msg::Ok`] on the wire.
+pub(crate) const OK_BYTES: &[u8] = b"\"Ok\"";
+/// The empty access probe, `Msg::Auth("")`, on the wire.
+pub(crate) const PROBE_BYTES: &[u8] = b"{\"Auth\":\"\"}";
+
 fn dec(b: &[u8]) -> Option<Msg> {
 	serde_json::from_slice(b).ok()
 }
 
 /// How many inbound messages to read while waiting for a specific reply.
 const MAX_WAIT_MSGS: usize = 16;
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn fixed_messages_match_their_encoding() {
+		assert_eq!(enc(&Msg::Ok), OK_BYTES);
+		assert_eq!(enc(&Msg::Auth(String::new())), PROBE_BYTES);
+	}
+}

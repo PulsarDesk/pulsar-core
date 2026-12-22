@@ -9,6 +9,7 @@
 
 use super::pake::{self, Credential};
 use super::*;
+use crate::connection::Attempt;
 
 /// The host's verdict on an access request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,17 +26,67 @@ pub enum AuthOutcome {
 }
 
 /// Client: put a password attempt on the wire — `Auth("")` for "no password", a PAKE
-/// offer otherwise (PAKE-capable host required).
+/// offer otherwise (PAKE-capable host required). [`Session::recv`] repeats it until the verdict
+/// ([`recv_reply`]). The same password again before its verdict is a copy of the running attempt,
+/// not a new one: the host would count it as a second guess.
 async fn send_attempt(session: &mut Session, password: &str) -> Result<(), ConnError> {
 	if password.is_empty() {
 		session.pake_client = None;
-		return session.send(&enc(&Msg::Auth(String::new()))).await;
+		session.resend.attempt = None;
+		session.resend.until_verdict(vec![PROBE_BYTES.to_vec()]);
+		return session.send(PROBE_BYTES).await;
+	}
+	if session.resend.attempt.as_ref().is_some_and(|a| a.password == password) {
+		for m in session.resend.copies() {
+			session.send(&m).await?;
+		}
+		return Ok(());
 	}
 	if !session.peer_supports_pake().await {
 		return Err(ConnError::PeerOutdated);
 	}
-	let msg = pake::client_start(session, password);
-	session.send(&enc(&msg)).await
+	let msg = enc(&pake::client_start(session, password));
+	session.resend.attempt = Some(Attempt {
+		password: password.to_string(),
+		since: tokio::time::Instant::now(),
+	});
+	session.resend.until_verdict(vec![msg.clone()]);
+	session.send(&msg).await
+}
+
+/// Client: the host's next message, with the PAKE reply answered here. A verdict ends the
+/// repeats of the attempt. `None` = the session closed.
+async fn recv_reply(session: &mut Session) -> Result<Option<Option<Msg>>, ConnError> {
+	loop {
+		let Some(bytes) = session.recv().await else {
+			return Ok(None);
+		};
+		match dec(&bytes) {
+			Some(Msg::AuthPakeReply(r)) => pake::client_on_reply(session, r).await?,
+			m => {
+				if matches!(m, Some(Msg::NeedPassword)) {
+					// A host replies to a password offer first, and gives up on that only after
+					// `CONFIRM_TIMEOUT`.
+					let offered = session.pake_client.is_some()
+						&& session
+							.resend
+							.attempt
+							.as_ref()
+							.is_some_and(|a| a.since.elapsed() < pake::CONFIRM_TIMEOUT);
+					if session.resend.is_extra_ask(offered) {
+						continue;
+					}
+				}
+				if matches!(
+					m,
+					Some(Msg::Ok | Msg::Denied | Msg::NeedPassword | Msg::NeedTotp(_))
+				) {
+					session.resend.stop();
+				}
+				return Ok(Some(m));
+			}
+		}
+	}
 }
 
 /// Client: send the access request (with the one-time password, which may be
@@ -45,13 +96,12 @@ async fn send_attempt(session: &mut Session, password: &str) -> Result<(), ConnE
 pub async fn authenticate(session: &mut Session, password: &str) -> Result<AuthOutcome, ConnError> {
 	send_attempt(session, password).await?;
 	loop {
-		match session.recv().await {
-			Some(bytes) => match dec(&bytes) {
+		match recv_reply(session).await? {
+			Some(m) => match m {
 				Some(Msg::Ok) => return Ok(AuthOutcome::Accepted),
 				Some(Msg::Denied) => return Ok(AuthOutcome::Denied),
 				Some(Msg::NeedPassword) => return Ok(AuthOutcome::NeedPassword),
 				Some(Msg::NeedTotp(retry)) => return Ok(AuthOutcome::NeedTotp(retry)),
-				Some(Msg::AuthPakeReply(r)) => pake::client_on_reply(session, r).await?,
 				_ => continue,
 			},
 			None => return Ok(AuthOutcome::Denied),
@@ -137,6 +187,10 @@ pub async fn recv_client_auth(session: &mut Session) -> ClientAuth {
 		// this the host's Allow / Deny prompt would stay open until its timeout.
 		Some(Msg::Bye) => ClientAuth::Gone,
 		Some(m) => match as_attempt(m) {
+			// A copy of the offer just checked is not another guess.
+			Some(AuthAttempt::Pake(o)) if session.resend.last_offer.as_ref() == Some(&o) => {
+				ClientAuth::Keepalive
+			}
 			Some(a) => ClientAuth::Attempt(a),
 			None => ClientAuth::Keepalive,
 		},
@@ -158,20 +212,15 @@ pub enum HostAuth {
 /// Client: read the host's next auth reply (used to race a host approval against
 /// the user typing a password). PAKE replies are answered internally.
 pub async fn recv_host_auth(session: &mut Session) -> HostAuth {
-	loop {
-		match session.recv().await.as_deref().and_then(dec) {
-			Some(Msg::Ok) => return HostAuth::Ok,
-			Some(Msg::Denied) => return HostAuth::Denied,
-			Some(Msg::NeedPassword) => return HostAuth::NeedPassword,
-			Some(Msg::NeedTotp(retry)) => return HostAuth::NeedTotp(retry),
-			Some(Msg::AuthPakeReply(r)) => {
-				if pake::client_on_reply(session, r).await.is_err() {
-					return HostAuth::Gone;
-				}
-			}
-			None => return HostAuth::Gone,
-			_ => return HostAuth::Other,
-		}
+	match recv_reply(session).await {
+		Ok(Some(m)) => match m {
+			Some(Msg::Ok) => HostAuth::Ok,
+			Some(Msg::Denied) => HostAuth::Denied,
+			Some(Msg::NeedPassword) => HostAuth::NeedPassword,
+			Some(Msg::NeedTotp(retry)) => HostAuth::NeedTotp(retry),
+			_ => HostAuth::Other,
+		},
+		Ok(None) | Err(_) => HostAuth::Gone,
 	}
 }
 

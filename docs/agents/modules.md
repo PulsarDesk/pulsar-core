@@ -44,6 +44,11 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   (NAT-PMP inline, UPnP-IGD in the background; renewed every 10 min, deleted on drop; skipped
   for loopback nodes / relay-only / `Config::port_mapping = false`). Measured 2026-11-08: a
   home router behind the ISP's CGNAT let 0 punch packets through without it, all with it.
+  `connection/resend.rs` (2026-12-22): **repeats of one-datagram requests** (`Register`, `Connect`,
+  the password messages, `StartStream`). `Session::recv` sends the session ones, so they go out
+  only while the caller reads. `StartStream` stops at the host's `Ok` or the first media packet:
+  a second one restarts a Wayland host whose portal dialog is still open. The same password sent
+  again before its verdict is a copy, not a new guess.
   `connection/path.rs` (2026-11-09, Auto mode): **path watchdog** — a relay-rendezvous session
   on Direct whose direct path is silent 3 s while the relay answers a probe falls back to the
   relay without dropping (`live_transport()` → Relay; `transport()` stays the connect-time

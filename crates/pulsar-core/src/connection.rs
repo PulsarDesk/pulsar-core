@@ -23,7 +23,7 @@ use pulsar_proto::{
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex, Notify};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use crate::config::NetworkMode;
 use crate::crypto::{Identity, LocalHs, PeerHs, Role, Session as Crypto};
@@ -33,16 +33,21 @@ mod handlers;
 mod node;
 mod path;
 mod portmap;
+mod resend;
 mod session;
 mod types;
 
 pub use node::{Node, RelayCreds, RelayStats, Traffic, traffic};
 pub use session::{Session, SessionSender};
+pub(crate) use resend::Attempt;
 
 use types::{Inner, SessionState};
 
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(3);
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(3);
+/// `Register` and `Connect` are repeated this long after the first send, then after twice that
+/// and so on, within the timeouts above (at most 4 sends).
+const RELAY_RETRY: Duration = Duration::from_millis(400);
 /// How long `connect` waits for the punch to be answered (after the opening burst) before it
 /// starts the session on the relay. Punches are retransmitted every [`PUNCH_RETRY`] meanwhile,
 /// and both ends keep punching in the background for [`BACKGROUND_PUNCH`] after that.

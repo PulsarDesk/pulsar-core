@@ -547,6 +547,7 @@ impl Node {
 			data_rx,
 			rate_cap_kbps: 0, // host side accepts; the client is the one that requests bitrate
 			pake_client: None,
+			resend: Default::default(),
 		});
 	}
 
@@ -819,6 +820,7 @@ impl Node {
 			data_rx,
 			rate_cap_kbps: 0, // direct-IP host accept: no relay, no cap
 			pake_client: None,
+			resend: Default::default(),
 		});
 	}
 
@@ -1457,6 +1459,7 @@ mod tests {
 			data_rx,
 			rate_cap_kbps: 0,
 			pake_client: None,
+			resend: Default::default(),
 		};
 		assert_eq!(sess.live_transport().await, Transport::Direct);
 		(peer_crypto, sess, proven)

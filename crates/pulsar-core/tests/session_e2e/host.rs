@@ -117,6 +117,8 @@ pub struct HostLog {
 	pub stats: Mutex<Vec<ClientStats>>,
 	pub accepted: AtomicU32,
 	pub rejected: AtomicU32,
+	/// Password attempts that failed: what the apps' lockout counts.
+	pub wrong_guesses: AtomicU32,
 	/// Accepted sessions whose serve loop has returned (host resources released).
 	pub ended: AtomicU32,
 	pub keyframe_requests: AtomicU32,
@@ -187,7 +189,7 @@ impl Host {
 }
 
 /// `Some(view_only)` when the session may start.
-async fn authorize(session: &mut Session, policy: &Policy) -> Option<bool> {
+async fn authorize(session: &mut Session, policy: &Policy, log: &HostLog) -> Option<bool> {
 	// The popup opens once the client turned out to have no valid password.
 	let mut popup_at: Option<tokio::time::Instant> = None;
 	loop {
@@ -201,8 +203,12 @@ async fn authorize(session: &mut Session, policy: &Policy) -> Option<bool> {
 			m = recv_client_auth(session) => match m {
 				ClientAuth::Attempt(_) if policy.unattended => return Some(false),
 				ClientAuth::Attempt(a) => {
+					let guess = !a.is_empty();
 					if a.verify(session, &policy.password, "").await != Credential::None {
 						return Some(false);
+					}
+					if guess {
+						log.wrong_guesses.fetch_add(1, Relaxed);
 					}
 					let _ = need_password(session).await;
 					popup_at.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(300));
@@ -226,7 +232,7 @@ async fn run_session(
 	view_only: Arc<AtomicBool>,
 	outbound: Arc<Mutex<Option<mpsc::Sender<DataMsg>>>>,
 ) {
-	let Some(vo) = authorize(&mut session, &policy).await else {
+	let Some(vo) = authorize(&mut session, &policy, &log).await else {
 		let _ = reject(&mut session).await;
 		log.rejected.fetch_add(1, Relaxed);
 		return;
