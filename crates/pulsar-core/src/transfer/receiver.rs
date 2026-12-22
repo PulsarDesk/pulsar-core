@@ -36,6 +36,9 @@ const AHEAD_MAX: usize = 8192;
 const AHEAD_BYTES: usize = 8 * 1024 * 1024;
 /// Blocks of an old file whose checksums are told ahead of the sender's answers.
 const COMPARE_AHEAD: u64 = 16;
+/// Two files are written at the same time for all that the clocks tell when it is less than this
+/// (ms): FAT keeps 2 s, and systems look at the clock only every few ms.
+const AT_ONCE: i64 = 3_000;
 /// Offered names that become one and the same here get this many numbers in an update.
 const NUMBERS: u32 = 100;
 
@@ -443,12 +446,13 @@ impl Old {
 	/// All its blocks were the same: are they still? A program may have written to it since, or
 	/// another transfer replaced it. With the source's time on it nobody would ever notice.
 	fn still_same(&mut self, port: &Port) -> Result<bool, Reason> {
-		for _ in 0..3 {
+		for i in 0..3 {
 			let now = match std::fs::symlink_metadata(&self.path) {
 				Ok(m) if m.is_file() && m.len() == self.size => Seen::new(&self.path, &m),
 				_ => return Ok(false),
 			};
-			if now == self.seen {
+			// (Written to a moment ago: another write now would leave the same coarse time.)
+			if now == self.seen && (i > 0 || !now.fresh(AT_ONCE)) {
 				return Ok(true);
 			}
 			// Perhaps only its time or its permissions.
@@ -560,6 +564,8 @@ struct Saver {
 	names: Names,
 	/// Update: which offered file (path hash) has which place here (hash of the path here).
 	claimed: HashMap<u64, u64>,
+	/// Numbered files that were taken for an earlier copy by their size and time alone.
+	guessed: HashSet<u64>,
 	/// Update: folders [`Config::overwrite`] agreed to.
 	agreed: HashSet<String>,
 	/// The names at the top that the journal has.
@@ -574,6 +580,8 @@ impl Saver {
 		} else {
 			1
 		};
+		#[cfg(test)]
+		let step = config.coarse.unwrap_or(step);
 		Self {
 			rules: paths::probe(&root),
 			root,
@@ -590,6 +598,7 @@ impl Saver {
 			step,
 			names: Names::default(),
 			claimed: HashMap::new(),
+			guessed: HashSet::new(),
 			agreed: HashSet::new(),
 		}
 	}
@@ -880,6 +889,11 @@ impl Saver {
 				_ => true,
 			};
 			if ours {
+				if n > 0
+					&& matches!(&spot, Spot::File(h, _) if self.journal.named.get(&sent) != Some(h))
+				{
+					self.guessed.insert(place);
+				}
 				self.claimed.insert(place, sent);
 				return spot;
 			}
@@ -913,17 +927,32 @@ impl Saver {
 		if saved.is_some_and(|s| s.sig == 0 || s.doubt.is_some()) {
 			return Compared::Unsure;
 		}
-		// A coarse clock proves less; then the sender's other time has to help.
-		let known = e.changed > 0;
-		if !self.same_time(e, m) || self.step > 10 && !known && existing::mtime(m) != e.mtime {
+		let exact = e.mtime > 0 && existing::mtime(m) == e.mtime;
+		if !self.modern {
+			// This sender cannot compare: what is unsure is sent whole. So where the disk here keeps
+			// no exact time a near one has to do, or all of it would be sent each time.
+			return match exact || self.step <= 10 && self.same_time(e, m) {
+				true => Compared::Same,
+				false => Compared::Unsure,
+			};
+		}
+		// A near time may be the rounded one of a copy, or a file written a moment earlier.
+		if !exact {
 			return Compared::Unsure;
 		}
-		// Changed after it was copied, though the time says it is old: some program put that back.
 		let placed = existing::placed(&self.at(here), m);
-		if known && placed > 0 && e.changed.saturating_add(self.clock) > placed {
-			return Compared::Unsure;
+		let sure = if e.changed > 0 && placed > 0 {
+			// Changed after it was copied, though the time says it is old: some program put that
+			// back. Or both were written at the same moment, and neither is a copy.
+			e.changed.saturating_add(self.clock).saturating_add(AT_ONCE) <= placed
+		} else {
+			// Only the time says something. It has to be one that was set.
+			existing::whole_ms(m)
+		};
+		match sure {
+			true => Compared::Same,
+			false => Compared::Unsure,
 		}
-		Compared::Same
 	}
 
 	/// Where a file of this transfer was saved, if its place says so.
@@ -1049,7 +1078,11 @@ impl Saver {
 		if same == Compared::Same {
 			return Ok(Some(Found::Same));
 		}
+		let guessed = self.guessed.contains(&store::path_hash(&here));
 		if !self.modern {
+			if guessed {
+				return Err(IN_THE_WAY);
+			}
 			same = Compared::Different;
 		}
 		let path = self.at(&here);
@@ -1060,7 +1093,9 @@ impl Saver {
 			sum,
 		};
 		let mut old = theirs(&path, None);
-		let locked = existing::locked(&path, &m);
+		// It only looks like an earlier copy of this one, and may be the user's own.
+		let kept = guessed.then_some(Obstacle::InTheWay);
+		let locked = kept.or_else(|| existing::locked(&path, &m));
 		let small = e.size <= BLOCK;
 		if same == Compared::Different {
 			if locked.is_some() {

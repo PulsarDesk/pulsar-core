@@ -885,6 +885,10 @@ struct Live {
 impl Live {
 	/// An update of `Game` in the rig's target.
 	fn new(r: &Rig, now: i64) -> Self {
+		Self::start(r, now, true)
+	}
+
+	fn start(r: &Rig, now: i64, modern: bool) -> Self {
 		let mut config = r.config.clone();
 		let last = Arc::new(Mutex::new(None));
 		let l = last.clone();
@@ -908,7 +912,7 @@ impl Live {
 			into: None,
 			wanted: None,
 			existing: Some(Existing::Update),
-			modern: true,
+			modern,
 			folders: vec!["Game".into()],
 			now,
 		};
@@ -1171,4 +1175,161 @@ fn a_file_mode_counts_for_replaced_files_too() {
 		let m = std::fs::metadata(r.dst(f)).unwrap();
 		assert_eq!(m.permissions().mode() & 0o777, 0o755, "{f}");
 	}
+}
+
+/// A game save has a fixed size, and both sides saved at the same moment: an equal or nearly equal
+/// time proves nothing, on a disk that keeps exact times and on others.
+#[test]
+fn files_written_at_the_same_moment_are_compared() {
+	for (i, step) in [1, 10, 2000].into_iter().enumerate() {
+		let mut r = Rig::new(&format!("up-moment{i}"));
+		r.config.coarse = Some(step);
+		for (name, len) in [("save", 10), ("big", 9 * MIB)] {
+			let p = format!("Game/{name}");
+			put(&r.src(&p), &noise(len, 1));
+			put(&r.dst(&p), &noise(len, 2));
+			let t = (time(&r.src(&p)) / step * step) as u64;
+			let t = SystemTime::UNIX_EPOCH + Duration::from_millis(t);
+			set_time(&r.dst(&p), t);
+		}
+		let x = r.update();
+		assert!(tree(&r.src("Game")) == tree(&r.dst("Game")), "{step} ms");
+		assert_eq!((x.r.files, x.r.problem_count), (2, 0));
+	}
+}
+
+/// As written by the programs themselves, without any help.
+#[test]
+fn saves_written_one_after_the_other() {
+	let r = Rig::new("up-saves");
+	for i in 0..100 {
+		put(&r.src(&format!("Game/{i}")), &noise(10, i));
+		put(&r.dst(&format!("Game/{i}")), &noise(10, i + 1000));
+	}
+	r.update();
+	assert!(tree(&r.src("Game")) == tree(&r.dst("Game")));
+}
+
+/// A drive with coarse times: what did not change is read, and not sent.
+#[test]
+fn a_coarse_clock_does_not_send_everything_again() {
+	let mut r = Rig::new("up-coarse");
+	r.config.coarse = Some(2000);
+	for i in 0..300 {
+		let p = format!("Game/{}/{i}", i % 7);
+		r.both(&p, &noise(1000 + i, i as u64));
+		let t = Duration::from_secs(1_000_000_000 + 2 * i as u64);
+		set_time(
+			&r.src(&p),
+			SystemTime::UNIX_EPOCH + t + Duration::from_millis(1234),
+		);
+		set_time(&r.dst(&p), SystemTime::UNIX_EPOCH + t);
+	}
+	put(&r.src("Game/3/3"), &noise(1003, 99));
+	let t = std::fs::metadata(r.dst("Game/3/3")).unwrap().modified();
+	set_time(&r.src("Game/3/3"), t.unwrap() + Duration::from_millis(700));
+	let x = r.update();
+	assert_eq!((r.sent(), x.r.files), (1003, 300));
+	assert!(tree(&r.src("Game")) == tree(&r.dst("Game")));
+}
+
+/// The sender knows no change times (exFAT, an app's own files): the time alone has to look like
+/// one that a copy was given. One from before updates cannot compare; nothing is sent for nothing.
+#[test]
+fn a_time_nobody_set_is_not_trusted() {
+	for modern in [true, false] {
+		for (nanos, coarse, off, asks) in [
+			(0, 1, 0, false),
+			(1, 1, 0, modern),
+			(0, 10, 7, modern),
+			(0, 2000, 7, true),
+			(0, 1, 7, true),
+		] {
+			let mut r = Rig::new("up-unset");
+			r.config.coarse = Some(coarse);
+			put(&r.dst("Game/a"), b"mine");
+			let t = Duration::new(1_000_000_000, nanos);
+			set_time(&r.dst("Game/a"), SystemTime::UNIX_EPOCH + t);
+			// (Windows keeps 100 ns.)
+			let set = std::fs::metadata(r.dst("Game/a"))
+				.unwrap()
+				.modified()
+				.unwrap();
+			if nanos > 0 && set == SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000) {
+				continue;
+			}
+			let mut l = Live::start(&r, 0, modern);
+			assert_eq!(l.answer(), Some(Control::Accept { update: true }));
+			l.control(entry("Game/a", 4, 1_000_000_000_000 + off));
+			let a = l.answer().unwrap();
+			let what = format!("{modern} {nanos} {coarse} {off}: {a:?}");
+			match a {
+				Control::Skip { problem: None, .. } => assert!(!asks, "{what}"),
+				Control::Want { old, .. } => {
+					assert!(asks && (old == 4) == modern, "{what}");
+				}
+				_ => panic!("{what}"),
+			}
+		}
+	}
+}
+
+/// `a_b (1)` has the size and nearly the time of a file that would get this name. Whose it is
+/// cannot be told, so it is not replaced.
+#[test]
+fn a_numbered_file_that_only_looks_like_ours_stays() {
+	let mut r = Rig::new("up-guess");
+	r.config.coarse = Some(2000);
+	let a = r.src("Game/a\\b");
+	if cfg!(windows) || std::fs::write(&a, b"one").is_err() {
+		return;
+	}
+	put(&r.src("Game/a_b"), b"two!");
+	put(&r.dst("Game/a_b (1)"), b"mine");
+	let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+	set_time(&r.src("Game/a_b"), t + Duration::from_millis(700));
+	set_time(&r.dst("Game/a_b (1)"), t);
+	let x = r.update();
+	let way = Some(Obstacle::InTheWay);
+	assert_eq!(problems(&x.r), [("Game/a_b", Reason::DiskError, way)]);
+	assert_eq!(get(&r.dst("Game/a_b (1)")), b"mine");
+	assert_eq!(get(&r.dst("Game/a_b")), b"one");
+}
+
+/// How long a look at a folder takes in which nothing changed. `PULSAR_TARGET`: a folder on the
+/// disk to measure (FAT, exFAT); the source is in `TMPDIR`.
+#[ignore = "a measurement: --release --ignored --nocapture measure_update"]
+#[test]
+fn measure_update() {
+	let mut r = Rig::new("up-measure");
+	let target = std::env::var_os("PULSAR_TARGET").map_or(r.dir.join("target"), PathBuf::from);
+	std::fs::create_dir_all(target.join("Game")).unwrap();
+	let to = target.clone();
+	r.config.accept = Arc::new(move |_| Ok(to.clone().into()));
+	let mut bytes = 0;
+	for i in 0..20_003 {
+		let len = if i < 20_000 { i * 7919 % 40_000 } else { 300 * MIB };
+		bytes += len;
+		let p = r.src(&format!("Game/{}/{i}", i % 97));
+		put(&p, &noise(len, i as u64));
+		let t = Duration::from_millis(1_600_000_000_000 + i as u64 * 12_347);
+		set_time(&p, SystemTime::UNIX_EPOCH + t);
+	}
+	// Older than any doubt about the same moment.
+	std::thread::sleep(Duration::from_secs(4));
+	let step = super::existing::time_step(&target);
+	for what in ["copy", "unchanged", "unchanged again"] {
+		r.id = new_id();
+		let t = std::time::Instant::now();
+		let x = r.run(Existing::Update);
+		assert_eq!((x.rx, x.r.problem_count), (End::Done, 0));
+		eprintln!(
+			"times of {step} ms, {} files, {} MB: {what} in {:.1?}, {} bytes sent",
+			x.r.files,
+			bytes / 1_000_000,
+			t.elapsed(),
+			r.sent()
+		);
+	}
+	std::fs::remove_dir_all(target.join("Game")).unwrap();
 }

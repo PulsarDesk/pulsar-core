@@ -32,6 +32,14 @@ pub fn mtime(m: &Metadata) -> i64 {
 	ms(m.modified())
 }
 
+/// Is it a time as a transfer sets them, in whole milliseconds? Where the clock is finer, a file
+/// somebody has written to has such a time only by chance.
+pub fn whole_ms(m: &Metadata) -> bool {
+	let t = m.modified().ok();
+	let t = t.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+	t.is_some_and(|d| d.subsec_nanos() % 1_000_000 == 0)
+}
+
 /// When the file system last saw a change of any kind, in milliseconds since 1970 (0 = unknown).
 /// Unlike [`mtime`] it cannot be put back, so it finds a change somebody hid.
 #[cfg(unix)]
@@ -99,6 +107,12 @@ impl Seen {
 			changed: change_time(path, m),
 			file,
 		}
+	}
+
+	/// Was it written to in the last `ms`, or in the future by its clock?
+	pub fn fresh(&self, ms: i64) -> bool {
+		let written = self.modified.map_or(0, |t| self::ms(Ok(t)));
+		written.max(self.changed) > now_ms() - ms
 	}
 }
 

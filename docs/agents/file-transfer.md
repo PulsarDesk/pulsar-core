@@ -301,18 +301,28 @@ asked for, and only folders named in the offer are updated; anything else gets a
 change whose time was put back.
 
 1. Another size: changed.
-2. Same size, same time, and the source's file system saw no change since the file was put here:
-   the same, nothing is read. For the last part the sender tells the *change time* (`Entry::changed`:
-   ctime, on Windows ChangeTime), which no ordinary program can set, corrected by the difference of the two
-   clocks. File systems without it (FAT, exFAT as the source) and senders from before this leave
-   size and time.
+2. Same size, **exactly** the same time (ms), and the source's file system saw its last change at
+   least 3 s before the file was put here: the same, nothing is read. For the last part the sender
+   tells the *change time* (`Entry::changed`: ctime, on Windows ChangeTime), which no ordinary program
+   can set, corrected by the difference of the two clocks. Within the 3 s both may have been written
+   at the same moment, as the saves of a game that runs on both sides. Without change times (FAT,
+   exFAT, an app's own files as the source) the time here must be in whole milliseconds, as a copy
+   sets it; one that a program left by writing nearly never is.
 3. Same size and anything else: the contents are compared by SHA-256 per 4 MiB block, each side
    reading its own disk. Files of one block send their checksum along in `Want`, so tens of
    thousands of touched files cost no round trip each. When all is the same nothing is written; the
    file gets the source's time and is known by step 2 the next time.
 
-Times are compared as coarsely as the target keeps them, measured with a probe file (10 ms exFAT,
-2 s FAT). A step over 10 ms counts only together with the change time. What stays unseen: a file
+So on a disk that keeps no exact times (10 ms on exFAT, 2 s on FAT, measured with a probe file) each
+update reads the files whose size is the same, on both sides, and sends nothing for them. A nearly
+equal time used to be enough there, and left saves of a fixed size that differ. It still is for a
+sender that cannot compare, up to 10 ms, as everything would be sent again else.
+
+20 003 unchanged files, 1.3 GB, sender against receiver without a network, all in the cache of WSL
+(`measure_update`): 0.5 s on ext4 (0.7 s before the rule), 1.9 s on exFAT and 2.5 s on FAT (0.8 and
+0.7 s before), no file bytes sent. A real coarse drive adds the time it needs to read them all.
+
+What stays unseen: a file
 changed *at the target* with its size and time put back, a source without change times whose time
 was put back, and a clock that was wrong while the first copy was made. The change time at the target
 says when *anything* about the file changed, so two more stay unseen: a source changed with its time put
@@ -323,7 +333,8 @@ installer or archive (npm: 1985), where a file of the same size differs and the 
 That the transfer itself saved a file before a break proves nothing: a power cut can bring the old one
 back, and it may have been written to since. It is looked at like any other. And before a file that
 compared equal gets the source's time, size, times and identity must be what they were before the
-first byte was read; else it is read once more, and left (`Changed`) if it differs.
+first byte was read; else, or if it was written to in the last 3 s, it is read once more, and left
+(`Changed`) if it differs.
 
 **Parts of large files.** A changed file over 4 MiB is compared the same way: `Begin {compare: n}`,
 then the receiver tells `Sum {of: n}` for the blocks of its old file, 16 ahead, and the sender
@@ -353,7 +364,7 @@ with `Config::file_mode` replaced files get that mode, like new ones.
 | The folder itself is a link or a file | new copy, no question |
 | Refused by `overwrite` | left, reported (`Refused`); the folder itself: new copy, no question |
 | Name differs in case only | on a disk that ignores case it is that file: updated, `overwrite` sees its real name. Otherwise another file |
-| Two source names, one here | folders are merged; the second file gets a number, and keeps it in later updates |
+| Two source names, one here | folders are merged; the second file gets a number, and keeps it in later updates. One with that number that is known by its size and time alone may be the user's: if its content differs it stays, reported (`InTheWay`) |
 | Old file written to meanwhile | its unchanged blocks are read twice; a difference leaves it and reports `Changed`. Written to after that: replaced |
 
 Obstacles have the reason `DiskError` and `Problem::obstacle`; `Problem::text()` is the English

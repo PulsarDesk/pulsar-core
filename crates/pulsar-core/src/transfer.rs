@@ -512,6 +512,9 @@ pub struct Config {
 	#[doc(hidden)]
 	#[allow(clippy::type_complexity)]
 	pub before_replace: Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>,
+	/// As if the target kept times this coarsely (ms).
+	#[cfg(test)]
+	pub coarse: Option<i64>,
 }
 
 impl Config {
@@ -530,6 +533,8 @@ impl Config {
 			existing: Existing::default(),
 			overwrite: None,
 			before_replace: None,
+			#[cfg(test)]
+			coarse: None,
 		}
 	}
 }
