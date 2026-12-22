@@ -167,8 +167,14 @@ and client of this device):
 - `job-<id>.json`: something this device started, until it is over.
 - `job-<id>.at`: how far a send is, for a list without a connection.
 - `in-<key>.log`: one JSON line per saved file and per checked block.
-- `left-<key>.json`: a partial file whose drive was out when its copy was given up. It is deleted when
-  the drive is back (`sweep`, or the next session).
+- `left-<key>-<folder>.json`: a folder with partial files whose drive was out when their copy was
+  given up, or sent elsewhere. They are deleted when the drive is back (`sweep`, or the next session).
+
+A copy has up to two partial files, `.pulsar-<key>.part` for a large file and `.pulsar-<key>.tmp` for
+one of up to 4 MiB; the journal knows whether either was begun. A missing one leaves a note, as the
+empty folder a drive is mounted on looks like a drive that lost it. The note goes when a partial
+file was deleted, when something else the copy saved is seen there, or after 180 days. Nothing but
+regular files of exactly these two names is deleted, whatever a note says.
 
 The next session with the peer starts what is left by itself, except what a user paused or what
 needs something first (`NoSpace`, `NoControl`, ...): `resume` continues those, and

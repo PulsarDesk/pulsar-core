@@ -21,6 +21,8 @@ const MIB: usize = 1 << 20;
 pub(super) struct Rig {
 	pub dir: PathBuf,
 	pub id: String,
+	/// The sender, as the target knows it.
+	pub peer: String,
 	pub config: Config,
 	/// File bytes that were sent.
 	sent: Arc<AtomicU64>,
@@ -51,6 +53,7 @@ impl Rig {
 		Self {
 			dir,
 			id: new_id(),
+			peer: "aa".into(),
 			config,
 			sent: Arc::default(),
 			cut: None,
@@ -164,7 +167,7 @@ impl Rig {
 		};
 		assert!(told.is_some());
 		let inc = Incoming {
-			peer: "aa".into(),
+			peer: self.peer.clone(),
 			id: self.id.clone(),
 			name,
 			dest: String::new(),

@@ -5,8 +5,8 @@
 //!   `job-<id>.at`: how far a send was.
 //! - `in-<key>.log`: a journal of what an incoming transfer has saved. The key is a hash of the
 //!   sender's public key AND the transfer id, so an id another device learned opens nothing.
-//! - `left-<key>.json`: the folder of a partial file that could not be deleted, because its drive was
-//!   not there.
+//! - `left-<key>-<folder>.json`: the folder of partial files that could not be deleted, because
+//!   their drive was not there.
 //!
 //! The journal says what was written, which is not what is on the disk: a power cut or a drive that
 //! is pulled out loses what was written last, and the app may never hear of it. So whenever a
@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -394,6 +394,9 @@ enum Line {
 	/// The partial file is this one now, empty.
 	#[serde(rename = "p")]
 	Part(u64),
+	/// A small file was begun: from now on there may be one that is not complete.
+	#[serde(rename = "q")]
+	Small,
 	/// It is complete up to this byte; checksum of the block that ends there.
 	#[serde(rename = "b")]
 	Block(u64, String),
@@ -479,6 +482,8 @@ struct Scan {
 	of: u64,
 	blocks: Vec<(u64, String)>,
 	synced: usize,
+	/// Was a small file ever begun?
+	small: bool,
 	totals: Option<(u64, u64)>,
 	/// Since the app opened it last: the last reason, and whether the target failed at any time.
 	stop: Option<Reason>,
@@ -536,6 +541,7 @@ impl Scan {
 				(self.of, self.synced, self.ended) = (sig, 0, false);
 				self.blocks.clear();
 			}
+			Line::Small => self.small = true,
 			Line::Block(to, sum) => self.blocks.push((to, sum)),
 			Line::Synced => self.synced = self.blocks.len(),
 			Line::Cut(to) => {
@@ -597,6 +603,8 @@ pub struct Record {
 	file: File,
 	path: PathBuf,
 	timed: u64,
+	/// The journal has [`Line::Small`].
+	small: bool,
 }
 
 fn key(peer: &str, id: &str) -> String {
@@ -611,8 +619,10 @@ fn log_path(dir: &Path, key: &str) -> PathBuf {
 	dir.join(format!("in-{key}.log"))
 }
 
-fn left_path(dir: &Path, key: &str) -> PathBuf {
-	dir.join(format!("left-{key}.json"))
+/// One per folder: a transfer may have been sent to another drive since.
+fn left_path(dir: &Path, key: &str, folder: &Path) -> PathBuf {
+	let folder = path_hash(&folder.to_string_lossy());
+	dir.join(format!("left-{key}-{folder:016x}.json"))
 }
 
 /// Where the partial file of a transfer is: next to what it becomes, on the same disk.
@@ -628,7 +638,7 @@ impl Record {
 		let path = log_path(dir, &key);
 		let file = File::options().append(true).create_new(true).open(&path)?;
 		// A partial file of this name is ours again.
-		let _ = std::fs::remove_file(left_path(dir, &key));
+		let _ = std::fs::remove_file(left_path(dir, &key, &head.target.folder));
 		let mut r = Self {
 			head: head.clone(),
 			dirs: HashMap::new(),
@@ -640,6 +650,7 @@ impl Record {
 			file,
 			path,
 			timed: 0,
+			small: false,
 		};
 		r.line(&Line::Head(head))?;
 		r.line(&Line::Run(*RUN))?;
@@ -711,6 +722,7 @@ impl Record {
 			file,
 			path,
 			timed: 0,
+			small: s.small,
 		};
 		// The torn line, if any, ends here.
 		r.file.write_all(b"\n").ok()?;
@@ -862,6 +874,14 @@ impl Record {
 			..Part::default()
 		};
 		self.line(&Line::Part(self.part.of))
+	}
+
+	/// A small file is about to be made in [`small_file`](Self::small_file).
+	pub fn start_small(&mut self) -> std::io::Result<()> {
+		if !std::mem::replace(&mut self.small, true) {
+			self.line(&Line::Small)?;
+		}
+		Ok(())
 	}
 
 	pub fn add_block(&mut self, upto: u64, sum: &[u8; 32]) -> std::io::Result<()> {
@@ -1163,46 +1183,98 @@ pub fn answer_later(state_dir: &Path, peer: &str, id: &str, existing: Existing) 
 	j.filter(|j| !j.dropped)
 }
 
-/// A partial file on a drive that was not there when its transfer was given up.
+/// Partial files on a drive that was not there when their transfer was given up.
 #[derive(Serialize, Deserialize)]
 struct Left {
 	folder: PathBuf,
+	/// Names the transfer has saved in it: with one of them there the drive is back, and what is
+	/// missing then is gone.
+	#[serde(default)]
+	beside: Vec<String>,
+}
+
+impl Left {
+	/// Is what the transfer saved there?
+	fn drive_is_there(&self) -> bool {
+		let there = |n: &String| std::fs::symlink_metadata(self.folder.join(n)).is_ok();
+		self.beside.iter().any(there)
+	}
+}
+
+/// What deleting a partial file came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gone {
+	Deleted,
+	/// It is not there. Neither is it if its drive is out.
+	Missing,
+	/// The drive does not let it go, or is not ready.
+	Stuck,
+}
+
+/// Delete a file of ours. A folder or a link of that name is not one.
+fn delete_part(file: &Path) -> Gone {
+	let deleted = std::fs::symlink_metadata(file).and_then(|m| {
+		if !m.is_file() {
+			return Ok(Gone::Missing);
+		}
+		std::fs::remove_file(file).map(|_| Gone::Deleted)
+	});
+	deleted.unwrap_or_else(|e| match e.kind() {
+		ErrorKind::NotFound => Gone::Missing,
+		_ => Gone::Stuck,
+	})
 }
 
 /// Delete a journal and the partial files of its transfer.
 fn delete_log(log: &Path) {
 	let scan = Scan::read(log);
-	if let Some((h, of)) = scan.and_then(|s| Some((s.head?, s.of))) {
+	if let Some((h, s)) = scan.and_then(|mut s| Some((s.head.take()?, s))) {
 		let key = key(&h.peer, &h.id);
 		let part = part_path(&h.target.folder, &key);
-		let _ = std::fs::remove_file(part.with_extension("tmp"));
-		// It should be there; the folder may be, though its drive is not.
-		if std::fs::remove_file(part).is_err() && of != 0 {
-			let left = Left {
-				folder: h.target.folder,
-			};
-			let dir = log.parent().unwrap_or(Path::new(""));
-			let _ = serde_json::to_vec(&left).map(|d| std::fs::write(left_path(dir, &key), d));
+		let left = Left {
+			folder: h.target.folder,
+			beside: s.top.into_iter().take(16).collect(),
+		};
+		let (small, large) = (delete_part(&part.with_extension("tmp")), delete_part(&part));
+		// The folder may be there, though its drive is not. The large file is missed for sure; a
+		// small one that was begun may have got its name since, and then that is there.
+		let missed = small == Gone::Stuck
+			|| large == Gone::Stuck
+			|| large == Gone::Missing && s.of != 0
+			|| small == Gone::Missing && s.small && !s.ended && !left.drive_is_there();
+		if missed {
+			let note = left_path(log.parent().unwrap_or(Path::new("")), &key, &left.folder);
+			let _ = serde_json::to_vec(&left).map(|d| replace(&note, &d));
 		}
 	}
 	let _ = std::fs::remove_file(log);
 }
 
+/// The transfer a note is about, if it is one of ours: `left-<key>-<folder>.json`, or without the
+/// folder from earlier versions.
+fn key_of_note(name: &str) -> Option<&str> {
+	let name = name.strip_prefix("left-")?.strip_suffix(".json")?;
+	let key = name.split_once('-').map_or(name, |(key, _)| key);
+	let ours = key.len() == 24 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+	ours.then_some(key)
+}
+
 /// Delete the partial files whose drive is back.
 pub fn clean_left(dir: &Path) {
 	for n in names(dir) {
-		let key = n
-			.strip_prefix("left-")
-			.and_then(|n| n.strip_suffix(".json"));
-		let Some(key) = key else { continue };
+		let Some(key) = key_of_note(&n) else { continue };
 		let note = dir.join(&n);
 		let read = || serde_json::from_slice::<Left>(&std::fs::read(&note).ok()?).ok();
+		let again = |l: &Left| {
+			// A transfer that began again there uses the file.
+			head_of(&log_path(dir, key)).is_some_and(|(h, _)| h.target.folder == l.folder)
+		};
 		let done = match read() {
-			// (A transfer that began again uses the file.)
-			Some(l) if !log_path(dir, key).exists() => {
+			Some(l) if !again(&l) => {
 				let part = part_path(&l.folder, key);
-				let _ = std::fs::remove_file(part.with_extension("tmp"));
-				std::fs::remove_file(part).is_ok()
+				let gone = [delete_part(&part.with_extension("tmp")), delete_part(&part)];
+				!gone.contains(&Gone::Stuck)
+					&& (gone.contains(&Gone::Deleted) || l.drive_is_there())
 			}
 			_ => true,
 		};
@@ -1550,6 +1622,40 @@ mod tests {
 		sweep(&d, Duration::from_secs(3600));
 		assert_eq!(std::fs::read_dir(&drive).unwrap().count(), 0);
 		assert!(!names(&d).any(|n| n.starts_with("left-")));
+	}
+
+	/// Only what a transfer made is deleted, whatever a note says or a file is called.
+	#[test]
+	fn a_note_deletes_nothing_but_partial_files() {
+		let d = test_dir("store-notes");
+		let drive = d.join("drive");
+		std::fs::create_dir(&drive).unwrap();
+		let note = |name: &str, folder: &Path| {
+			let text = serde_json::json!({ "folder": folder }).to_string();
+			std::fs::write(d.join(format!("left-{name}.json")), text).unwrap();
+		};
+		let (key, other, dir) = ("0a".repeat(12), "0b".repeat(12), "0c".repeat(12));
+		for f in [
+			".pulsar-notes.tmp".into(),
+			".pulsar-notes.part".into(),
+			format!(".pulsar-{other}.tmp"),
+			format!("{key}.tmp"),
+			"save.tmp".into(),
+		] {
+			std::fs::write(drive.join(f), b"mine").unwrap();
+		}
+		std::fs::create_dir(drive.join(format!(".pulsar-{dir}.tmp"))).unwrap();
+		std::fs::write(drive.join(format!(".pulsar-{dir}.tmp/a")), b"mine").unwrap();
+		let before = std::fs::read_dir(&drive).unwrap().count();
+		let ours = drive.join(format!(".pulsar-{key}.tmp"));
+		std::fs::write(&ours, b"x").unwrap();
+		note("notes", &drive);
+		note(&dir, &drive);
+		// (As an earlier version named it.)
+		note(&key, &drive);
+		sweep(&d, Duration::from_secs(3600));
+		assert!(!ours.exists() && !d.join(format!("left-{key}.json")).exists());
+		assert_eq!(std::fs::read_dir(&drive).unwrap().count(), before);
 	}
 
 	#[test]

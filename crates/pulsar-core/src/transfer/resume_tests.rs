@@ -437,3 +437,102 @@ fn an_app_that_misbehaves_hangs_nothing() {
 	let got = rx.recv_timeout(std::time::Duration::from_secs(20));
 	assert_eq!(got, Ok((End::Done, 1, 1)));
 }
+
+/// The copy is given up while its drive is out: once that is back nothing of ours stays on it,
+/// whether the file that was being written was small or large, and all else does.
+#[test]
+fn what_a_drive_that_was_out_keeps_is_deleted_later() {
+	let peer = [0xaa; 32];
+	for small in [true, false] {
+		for beside in [false, true] {
+			for way in 0..4 {
+				let mut r = Rig::new(&format!("re-out{small}{beside}{way}"));
+				r.peer = store::hex(&peer);
+				if beside {
+					put(&r.src("Game/a"), b"whole");
+				}
+				let size = if small { 3 * MIB } else { 9 * MIB };
+				let file = if beside { "Game/b" } else { "b" };
+				put(&r.src(file), &noise(size, 1));
+				put(&r.dst(".pulsar-mine.tmp"), b"mine");
+				r.cut = Some(size as u64 / 2);
+				let source = if beside { "Game" } else { "b" };
+				let source = || vec![Source::path(r.src(source))];
+				let x = r.run_from(source(), Existing::NewCopy);
+				assert_eq!(x.rx, End::Stopped(Reason::Disconnected));
+				let ours = |r: &Rig| {
+					let all = tree(&r.dir.join("target"));
+					let of = |k: &&String| k.starts_with(".pulsar-") && !k.contains("mine");
+					all.keys().filter(of).cloned().collect::<Vec<_>>()
+				};
+				assert_eq!(ours(&r).len(), 1);
+				let (dir, target, out) =
+					(r.dir.join("state"), r.dir.join("target"), r.dir.join("out"));
+				std::fs::rename(&target, &out).unwrap();
+				if way % 2 == 0 {
+					// Where the drive was there is an empty folder now.
+					std::fs::create_dir(&target).unwrap();
+				}
+				match way {
+					0 => discard(&dir, &r.peer, &r.id),
+					1 => forget_peer(&dir, &peer),
+					2 => {
+						std::thread::sleep(std::time::Duration::from_millis(5));
+						sweep(&dir, std::time::Duration::ZERO);
+					}
+					_ => {
+						// It goes on somewhere else.
+						let other = r.dir.join("other");
+						std::fs::create_dir(&other).unwrap();
+						let mut again = Rig::new(&format!("re-out-again{small}{beside}"));
+						again.config = r.config.clone();
+						(again.id, again.peer) = (r.id.clone(), r.peer.clone());
+						let to = other.clone();
+						again.config.accept = Arc::new(move |_| Ok(to.clone().into()));
+						let x = again.run_from(source(), Existing::NewCopy);
+						assert_eq!(x.rx, End::Done);
+						assert!(
+							tree(&other).len() == tree(&r.dir.join("src")).len() - !beside as usize
+						);
+					}
+				}
+				// Not back yet.
+				sweep(&dir, std::time::Duration::from_secs(3600));
+				if way % 2 == 0 {
+					std::fs::remove_dir(&target).unwrap();
+				}
+				std::fs::rename(&out, &target).unwrap();
+				assert_eq!(ours(&r).len(), 1);
+				let mut whole = tree(&target);
+				whole.retain(|k, _| !k.starts_with(".pulsar-") || k.contains("mine"));
+				sweep(&dir, std::time::Duration::from_secs(3600));
+				assert!(
+					tree(&target) == whole,
+					"{small} {beside} {way}: {:?}",
+					ours(&r)
+				);
+				let notes = std::fs::read_dir(&dir).unwrap().flatten();
+				let notes = notes.filter(|e| e.file_name().to_string_lossy().starts_with("left-"));
+				assert_eq!(notes.count(), 0, "{small} {beside} {way}");
+			}
+		}
+	}
+}
+
+/// Given up with the drive in its place there is nothing to come back for.
+#[test]
+fn no_note_without_a_reason() {
+	let r = Rig::new("re-nonote");
+	for i in 0..5 {
+		put(&r.src(&format!("Game/{i}")), &noise(100_000, i));
+	}
+	let mut r = r;
+	r.cut = Some(250_000);
+	r.run(Existing::NewCopy);
+	let dir = r.dir.join("state");
+	discard(&dir, "aa", &r.id);
+	assert!(!tree(&r.dir.join("target"))
+		.keys()
+		.any(|k| k.contains(".pulsar-")));
+	assert_eq!(tree(&dir).len(), 0, "{:?}", tree(&dir).keys());
+}

@@ -1194,6 +1194,9 @@ impl Saver {
 		self.fits(size - from)?;
 		let path = self.temp(&entry);
 		self.may_write(&path, 0)?;
+		if size <= BLOCK {
+			self.journal.start_small().map_err(|e| disk(&e))?;
+		}
 		let open = || -> std::io::Result<File> {
 			// A link put there by somebody else must not be followed.
 			if from == 0 || !std::fs::symlink_metadata(&path)?.is_file() {
