@@ -180,6 +180,14 @@ folder. The sender walks the tree again, and the receiver skips what it has.
 `Waiting` for what goes on, `Paused(why)` for what does not, with sizes and progress. `stored` gives
 the same without a connection.
 
+**What the user says at once counts.** A status is told by the worker's thread, before the engine's
+task has seen its end. So `pause`, `resume`, `cancel`, `answer`, or sending the same again, that
+come while a worker ends (`Doing::Ending`, in this session or another) are kept in order
+(`Pump::later`) and done when it has let go of its files; the last word counts. An app may call them
+from `on_status` itself. A question to the peer that has no answer yet (`Get`) is taken back by
+`pause` and `cancel`. A `Get` for something we still send means that our pipe is over for the peer,
+if it ever answered on it: the `Reset` that said so was slower, or lost.
+
 **The target is asked for each time.** `accept` is called whenever a transfer begins or goes on, with
 the `Target` it answered when the copy began (`Offer::target`, and `going_on`). The `note` in it is the app's: the drive the
 folder is on, say. An error with a reason that can change (`NoDrive`, `NoFolder`, `ReadOnly`,

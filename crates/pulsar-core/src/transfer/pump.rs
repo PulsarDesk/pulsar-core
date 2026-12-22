@@ -68,9 +68,13 @@ pub enum Peer {
 
 enum Cmd {
 	Start(Start),
+	/// Go on with it, if nothing speaks against it by now.
+	GoOn(Start),
 	Pause(String),
 	Resume(String),
 	Cancel(String),
+	/// The peer gave it up.
+	Dropped(String),
 	Answer(String, Existing),
 	/// The video of this session lost this share of its packets.
 	StreamSuffers(f64),
@@ -78,6 +82,31 @@ enum Cmd {
 	Adopt,
 	/// A file of an old peer was not taken.
 	TellOld(Reason),
+}
+
+impl Cmd {
+	/// The transfer it is about.
+	fn id(&self) -> Option<&str> {
+		match self {
+			Cmd::Start(s) | Cmd::GoOn(s) => Some(&s.job.id),
+			Cmd::Pause(id) | Cmd::Resume(id) | Cmd::Answer(id, _) => Some(id),
+			Cmd::Cancel(id) | Cmd::Dropped(id) => Some(id),
+			Cmd::StreamSuffers(_) | Cmd::Adopt | Cmd::TellOld(_) => None,
+		}
+	}
+}
+
+/// What a transfer is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doing {
+	Nothing,
+	/// We asked the peer for it, and it has not answered.
+	Asking,
+	Running,
+	/// In another session with this peer.
+	RunningElsewhere,
+	/// Its worker is about to end, here or elsewhere. The app may know already.
+	Ending,
 }
 
 #[derive(Clone)]
@@ -227,7 +256,7 @@ impl Transfers {
 			heard: false,
 			waiting: VecDeque::new(),
 			known: HashMap::new(),
-			answers: Vec::new(),
+			later: Vec::new(),
 			cancelled: HashSet::new(),
 			asking: HashSet::new(),
 			old_out: None,
@@ -599,8 +628,9 @@ struct Pump {
 	waiting: VecDeque<Start>,
 	/// Every send of this session, to go on with it after a pause.
 	known: HashMap<String, Start>,
-	/// Answers to transfers whose worker is just ending.
-	answers: Vec<(String, Existing)>,
+	/// Said about transfers whose worker is just ending, in order. The app hears of the end before
+	/// this task does, and may answer at once.
+	later: Vec<Cmd>,
 	/// Told to stop for good. A worker that was ending for another reason is cancelled after it.
 	cancelled: HashSet<String>,
 	/// Transfers the peer started and is asked about.
@@ -636,11 +666,7 @@ impl Pump {
 		self.note_shares();
 		// What the user said just now counts, though nobody is there to hear it.
 		self.cmds.close();
-		let answers = std::mem::take(&mut self.answers);
-		let mut late: Vec<_> = answers
-			.into_iter()
-			.map(|(i, e)| Cmd::Answer(i, e))
-			.collect();
+		let mut late = std::mem::take(&mut self.later);
 		while let Ok(c) = self.cmds.try_recv() {
 			late.push(c);
 		}
@@ -796,7 +822,13 @@ impl Pump {
 
 	fn enqueue(&mut self, s: Start) {
 		let id = &s.job.id;
-		if self.waiting.iter().any(|w| w.job.id == *id) || self.active(id) {
+		if self.waiting.iter().any(|w| w.job.id == *id) {
+			return;
+		}
+		if self.active(id) {
+			if self.doing(id) == Doing::Ending {
+				self.later.push(Cmd::GoOn(s));
+			}
 			return;
 		}
 		if !s.job.dropped {
@@ -811,6 +843,32 @@ impl Pump {
 			.iter()
 			.any(|p| p.transfer == id && p.done_at.is_none())
 			|| self.old_out.as_ref().is_some_and(|o| o.0 == id)
+	}
+
+	fn doing(&self, id: &str) -> Doing {
+		let here = |p: &&Pipe| p.transfer == id && p.done_at.is_none();
+		let (mut asking, mut ending) = (false, false);
+		for p in self.pipes.iter().filter(here) {
+			match &p.worker {
+				Some(w) if !w.stop.ending() => return Doing::Running,
+				Some(_) => ending = true,
+				None => asking = true,
+			}
+		}
+		if let Some((_, _, stop)) = self.old_out.as_ref().filter(|o| o.0 == id) {
+			if !stop.ending() {
+				return Doing::Running;
+			}
+			ending = true;
+		}
+		let (dir, key) = (&self.config.state_dir, &self.key);
+		match () {
+			_ if asking => Doing::Asking,
+			_ if ending => Doing::Ending,
+			_ if work::running(dir, key, id) => Doing::RunningElsewhere,
+			_ if work::ending(dir, key, id) => Doing::Ending,
+			_ => Doing::Nothing,
+		}
 	}
 
 	/// One round: take in what came, let the workers and the network go on, sleep.
@@ -857,8 +915,8 @@ impl Pump {
 		while let Ok((pipe, end)) = self.ended.try_recv() {
 			self.worker_ended(pipe, end, now);
 		}
-		for (id, existing) in std::mem::take(&mut self.answers) {
-			self.command(Cmd::Answer(id, existing), now);
+		for c in std::mem::take(&mut self.later) {
+			self.command(c, now);
 		}
 		if allowed {
 			self.start_waiting(now);
@@ -1061,6 +1119,17 @@ impl Pump {
 
 	fn command(&mut self, c: Cmd, now: Us) {
 		let dir = self.config.state_dir.clone();
+		let doing = match c.id() {
+			// One after the other: the last word counts.
+			Some(id) if self.later.iter().any(|l| l.id() == Some(id)) => Doing::Ending,
+			Some(id) => self.doing(id),
+			None => Doing::Nothing,
+		};
+		if doing == Doing::Ending {
+			// What the worker still writes down must not undo it.
+			self.later.push(c);
+			return;
+		}
 		match c {
 			Cmd::StreamSuffers(loss) => self.cc.stream_suffers(loss, now),
 			Cmd::Adopt => self.adopt_at = Some(now),
@@ -1073,21 +1142,43 @@ impl Pump {
 				self.old_answer = Some((why, at));
 			}
 			Cmd::Start(s) => {
+				if doing == Doing::Nothing {
+					// (A worker that has just ended may have noted why it stopped.)
+					set_paused(&dir, &self.key, &s.job.id, None);
+				}
 				self.known.insert(s.job.id.clone(), s.clone());
 				self.enqueue(s);
 			}
-			Cmd::Pause(id) => {
-				let stops = self.stop(&id, Reason::Paused)
-					|| work::stop(&dir, &self.key, &id, Reason::Paused);
-				if !stops {
-					if let Some(s) = self.unqueue(&id) {
-						self.tell(&s.job, State::Paused(Reason::Paused));
-					}
+			Cmd::GoOn(s) => {
+				let job = Job::load(&dir, &s.job.id).filter(|j| j.peer == self.key);
+				if s.job.dropped || job.is_some_and(|j| !j.paused) {
+					self.enqueue(s);
 				}
-				set_paused(&dir, &self.key, &id, Some(Reason::Paused));
+			}
+			Cmd::Pause(id) => {
+				let stops = match doing {
+					Doing::Running => self.stop(&id, Reason::Paused),
+					_ => work::stop(&dir, &self.key, &id, Reason::Paused),
+				};
+				let asked = self.unask(&id, Reason::Paused, now);
+				let queued = self.unqueue(&id).map(|s| s.job);
+				let stored = set_paused(&dir, &self.key, &id, Some(Reason::Paused));
+				if stops {
+					return;
+				}
+				let why = State::Paused(Reason::Paused);
+				let told = |s: &Status| s.state == why;
+				if self.last.lock().unwrap().get(&id).is_some_and(told) {
+					return;
+				}
+				// One that stood still for another reason stands still for this one now.
+				let stored = stored.filter(|j| !j.dropped && j.asked.is_empty());
+				if let Some(job) = queued.or(asked).or(stored) {
+					self.tell(&job, why);
+				}
 			}
 			Cmd::Resume(id) => {
-				if self.active(&id) || work::running(&dir, &self.key, &id) {
+				if doing != Doing::Nothing {
 					return;
 				}
 				set_paused(&dir, &self.key, &id, None);
@@ -1141,9 +1232,7 @@ impl Pump {
 				}
 			}
 			Cmd::Answer(id, existing) => {
-				if self.active(&id) {
-					// The app was quicker than the end of the worker.
-					self.answers.push((id, existing));
+				if matches!(doing, Doing::Running | Doing::Asking) {
 					return;
 				}
 				Asked::take(&self.key, &id);
@@ -1163,19 +1252,48 @@ impl Pump {
 				}
 				self.enqueue(start);
 			}
-			Cmd::Cancel(id) => {
+			Cmd::Dropped(id) => {
+				self.asking.remove(&id);
+				self.unqueue(&id);
+				let left = Asked::take(&self.key, &id).or_else(|| {
+					let job = Job::load(&dir, &id).filter(|j| j.peer == self.key && !j.dropped);
+					let send = |j: &Job| matches!(j.what, What::Send { .. });
+					let outgoing = job.as_ref().is_some_and(send);
+					let started = || store::started(&dir, &self.key, &id);
+					Some(Asked {
+						question: super::Question {
+							folders: Vec::new(),
+							answer_here: false,
+						},
+						name: job.map(|j| j.name).or_else(started)?,
+						outgoing,
+					})
+				});
+				if let Some(a) = left {
+					self.tell(&self.job_of(&id, &a), State::Failed(Reason::Cancelled));
+				}
+				if Job::load(&dir, &id).is_some_and(|j| j.peer == self.key) {
+					Job::remove(&dir, &id);
+				}
 				self.known.remove(&id);
+				store::discard(&dir, &self.key, &id);
+			}
+			Cmd::Cancel(id) => {
 				self.fetches.lock().unwrap().retain(|f| f.id != id);
 				if self.stop(&id, Reason::Cancelled) {
+					self.known.remove(&id);
 					self.cancelled.insert(id);
 					return;
 				}
 				if work::stop(&dir, &self.key, &id, Reason::Cancelled) {
+					self.known.remove(&id);
 					// It runs in another session with this peer, which does the rest.
 					return;
 				}
 				let asked = Asked::take(&self.key, &id).map(|a| self.job_of(&id, &a));
 				let asking = self.asking.remove(&id);
+				let asked = self.unask(&id, Reason::Cancelled, now).or(asked);
+				self.known.remove(&id);
 				let queued = self.unqueue(&id).map(|s| s.job).or(asked);
 				let left = store::started(&dir, &self.key, &id);
 				let job = Job::load(&dir, &id)
@@ -1224,6 +1342,15 @@ impl Pump {
 			any = true;
 		}
 		any
+	}
+
+	/// Take back a question the peer has not answered yet ("give me this", "go on with this").
+	fn unask(&mut self, id: &str, why: Reason, now: Us) -> Option<Job> {
+		let asks =
+			|p: &Pipe| p.transfer == id && p.ours && p.worker.is_none() && p.done_at.is_none();
+		let i = self.pipes.iter().position(asks)?;
+		self.close(i, why.code(), now);
+		self.known.get(id).map(|s| s.job.clone())
 	}
 
 	fn unqueue(&mut self, id: &str) -> Option<Start> {
@@ -1421,11 +1548,11 @@ impl Pump {
 				.iter()
 				.position(|p| p.transfer == id && p.done_at.is_none());
 			// The peer opens it anew: for it the pipe before is over, we only have not heard so. Or
-			// both sides said "go on" at once: the offer is the answer to our question, too.
+			// both sides said "go on" at once: the offer is the answer to our question, too. A
+			// question that crossed our own offer is answered by that.
 			let Some(old) = old.filter(|o| {
 				let o = &self.pipes[*o];
-				let offer = matches!(first, Control::Offer { .. });
-				!o.ours || (offer && o.worker.is_none())
+				!o.ours || o.rx.heard() || !matches!(first, Control::Get { .. })
 			}) else {
 				return self.close(i, Reason::Busy.code(), now);
 			};
@@ -1559,32 +1686,9 @@ impl Pump {
 				});
 			}
 			_ => {
-				let dir = &self.config.state_dir;
-				self.asking.remove(&id);
-				let left = Asked::take(&self.key, &id).or_else(|| {
-					let job = Job::load(dir, &id).filter(|j| j.peer == self.key && !j.dropped);
-					let send = |j: &Job| matches!(j.what, What::Send { .. });
-					let outgoing = job.as_ref().is_some_and(send);
-					let started = || store::started(dir, &self.key, &id);
-					Some(Asked {
-						question: super::Question {
-							folders: Vec::new(),
-							answer_here: false,
-						},
-						name: job.map(|j| j.name).or_else(started)?,
-						outgoing,
-					})
-				});
-				if let Some(a) = left {
-					self.tell(&self.job_of(&id, &a), State::Failed(Reason::Cancelled));
-				}
-				if Job::load(dir, &id).is_some_and(|j| j.peer == self.key) {
-					Job::remove(dir, &id);
-				}
-				self.known.remove(&id);
-				store::discard(dir, &self.key, &id);
-				tracing::info!(pipe, "transfer: the peer gave one up");
 				self.close(i, 0, now);
+				tracing::info!(pipe, "transfer: the peer gave one up");
+				self.command(Cmd::Dropped(id), now);
 			}
 		}
 	}
@@ -2026,7 +2130,13 @@ impl Pump {
 	fn sleep_until(&self, next: Option<Us>) -> Us {
 		let now = self.now();
 		let busy = !self.pipes.is_empty() || self.old_out.is_some();
-		let mut at = now + if busy { 50_000 } else { 250_000 };
+		let mut at = now
+			+ match busy {
+				// The end of a worker of another session wakes nobody here.
+				_ if !self.later.is_empty() => 10_000,
+				true => 50_000,
+				false => 250_000,
+			};
 		at = at.min(next.unwrap_or(at));
 		for p in &self.pipes {
 			let due = [p.tx.timeout(&self.rtt), p.rx.ack_due(p.used.load(SeqCst))];
@@ -2093,7 +2203,12 @@ fn tell(config: &Config, key: &str, last: Option<Status>, job: &Job, state: Stat
 fn after_the_end(config: &Config, key: &str, c: Cmd) {
 	let about_one = matches!(
 		c,
-		Cmd::Start(_) | Cmd::Pause(_) | Cmd::Resume(_) | Cmd::Cancel(_) | Cmd::Answer(..)
+		Cmd::Start(_)
+			| Cmd::Pause(_)
+			| Cmd::Resume(_)
+			| Cmd::Cancel(_)
+			| Cmd::Dropped(_)
+			| Cmd::Answer(..)
 	);
 	if !about_one {
 		return;
@@ -2119,7 +2234,7 @@ fn after_the_end(config: &Config, key: &str, c: Cmd) {
 			});
 			(job.filter(|j| !j.paused), gone)
 		}
-		Cmd::Cancel(id) => {
+		Cmd::Cancel(id) | Cmd::Dropped(id) => {
 			let job = Job::load(dir, &id).filter(|j| j.peer == key && !j.dropped);
 			store::discard(dir, key, &id);
 			(job, State::Failed(Reason::Cancelled))

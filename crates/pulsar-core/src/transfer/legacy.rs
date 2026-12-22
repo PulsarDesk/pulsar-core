@@ -48,7 +48,7 @@ pub fn send(
 	let mut report = Reporter::new(config, id, peer, true, name);
 	report.status.confirmed = false;
 	let r = sources.and_then(|s| send_all(s, &out, &wake, &stop, &mut report));
-	report.finish(r)
+	report.finish(r, &stop)
 }
 
 fn send_all(

@@ -388,6 +388,11 @@ impl Rx {
 		}
 	}
 
+	/// Did anything arrive?
+	pub fn heard(&self) -> bool {
+		self.next > 0
+	}
+
 	/// Answer the next [`Self::ack`] at once.
 	pub fn ask(&mut self) {
 		self.unacked = ACK_EVERY;

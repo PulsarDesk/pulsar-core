@@ -239,7 +239,10 @@ pub fn run(mut port: Port, out: Outgoing, config: Config) -> End {
 	let claim = Claim::take(&dir, &out.peer, &out.id, true, &port.stop);
 	let name = out.name.clone();
 	let r = match &claim {
-		Ok(_) => send(&mut port, out, &config, &mut report),
+		Ok(_) => {
+			store::runs(&dir, &out.peer, &out.id);
+			send(&mut port, out, &config, &mut report)
+		}
 		Err(why) => Err(*why),
 	};
 	if port.stop.was_asked() {
@@ -250,7 +253,7 @@ pub fn run(mut port: Port, out: Outgoing, config: Config) -> End {
 		});
 	}
 	let r = r.map_err(|why| if port.stop.on() { port.stop.why() } else { why });
-	report.finish(r)
+	report.finish(r, &port.stop)
 }
 
 /// A file the receiver wants.

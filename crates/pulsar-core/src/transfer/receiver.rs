@@ -71,12 +71,15 @@ pub fn run(mut port: Port, inc: Incoming, config: Config) -> End {
 	// Held until the last report: the worker that takes over reports after it.
 	let claim = Claim::take(&config.state_dir, &inc.peer, &inc.id, false, &port.stop);
 	let r = match &claim {
-		Ok(_) => receive(&mut port, inc, name, config, &mut report),
+		Ok(_) => {
+			store::runs(&config.state_dir, &inc.peer, &inc.id);
+			receive(&mut port, inc, name, config, &mut report)
+		}
 		Err(why) => Err(*why),
 	};
 	// Stopped from outside: that is the reason, whatever failed because of it.
 	let r = r.map_err(|why| if port.stop.on() { port.stop.why() } else { why });
-	report.finish(r)
+	report.finish(r, &port.stop)
 }
 
 fn receive(

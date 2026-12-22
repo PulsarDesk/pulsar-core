@@ -19,6 +19,8 @@ use super::{Config, Question, Reason, State, Status, PROBLEMS_KEPT, SAVED_KEPT};
 #[derive(Default)]
 pub struct Stop {
 	on: AtomicBool,
+	/// The worker is about to tell its last status.
+	over: AtomicBool,
 	asked: AtomicBool,
 	why: Mutex<Option<Reason>>,
 }
@@ -39,6 +41,10 @@ impl Stop {
 	}
 	pub fn on(&self) -> bool {
 		self.on.load(SeqCst)
+	}
+	/// It ends, or has ended: too late to tell it anything.
+	pub fn ending(&self) -> bool {
+		self.on() || self.over.load(SeqCst)
 	}
 	pub fn why(&self) -> Reason {
 		self.why.lock().unwrap().unwrap_or(Reason::Disconnected)
@@ -244,7 +250,9 @@ impl Reporter {
 		}
 	}
 
-	pub fn finish(&mut self, r: Result<(), Reason>) -> End {
+	pub fn finish(&mut self, r: Result<(), Reason>, stop: &Stop) -> End {
+		// Before the app hears of it: what it says next is for after this worker.
+		stop.over.store(true, SeqCst);
 		if let (Some(question), Err(Reason::Other)) = (self.question.take(), &r) {
 			let s = &mut self.status;
 			let (name, outgoing) = (s.name.clone(), s.outgoing);
@@ -300,11 +308,20 @@ pub struct Place {
 /// Holds the place of a running transfer.
 pub struct Claim(Place);
 
-/// Does this one run, in whatever session, and nobody has told it to stop?
+/// Does this one run, in whatever session, and is not about to end?
 pub fn running(dir: &Path, peer: &str, id: &str) -> bool {
+	any(dir, peer, id, |stop| !stop.ending())
+}
+
+/// Is there one, in whatever session, that is about to end? It may still change what is stored.
+pub fn ending(dir: &Path, peer: &str, id: &str) -> bool {
+	any(dir, peer, id, Stop::ending)
+}
+
+fn any(dir: &Path, peer: &str, id: &str, is: impl Fn(&Stop) -> bool) -> bool {
 	let g = RUNNING.lock().unwrap();
 	g.iter()
-		.any(|(p, stop)| p.dir == dir && p.peer == peer && p.id == id && !stop.on())
+		.any(|(p, stop)| p.dir == dir && p.peer == peer && p.id == id && is(stop))
 }
 
 /// End what runs with this peer, and wait until it has let go of its files.
@@ -333,7 +350,7 @@ pub fn stop(dir: &Path, peer: &str, id: &str, why: Reason) -> bool {
 	let g = RUNNING.lock().unwrap();
 	let this = |p: &Place| p.dir == dir && p.peer == peer && p.id == id;
 	let mut any = false;
-	for (_, stop) in g.iter().filter(|(p, s)| this(p) && !s.on()) {
+	for (_, stop) in g.iter().filter(|(p, s)| this(p) && !s.ending()) {
 		stop.stop(why);
 		any = true;
 	}

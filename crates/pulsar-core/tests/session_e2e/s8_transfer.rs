@@ -696,3 +696,189 @@ fn a_status_as_json() {
 	);
 	assert_eq!(serde_json::to_value(Existing::Update).unwrap(), "update");
 }
+
+// ---- What the user says the moment a state is told ----
+
+/// Calls the engine from the very callback that tells a state, once each time it is armed.
+#[derive(Clone, Default)]
+struct Quick(Arc<std::sync::Mutex<Inner>>);
+
+#[derive(Default)]
+struct Inner {
+	engine: Option<Transfers>,
+	armed: Option<(State, Say)>,
+}
+
+type Say = fn(&Transfers, &str);
+
+impl Quick {
+	fn listen(&self, config: &mut pulsar_core::transfer::Config) {
+		let (me, tell) = (self.clone(), config.on_status.clone());
+		config.on_status = Arc::new(move |s| {
+			let (id, state) = (s.id.clone(), s.state);
+			tell(s);
+			let mut g = me.0.lock().unwrap();
+			if g.armed.is_some_and(|(when, _)| when == state) {
+				let say = g.armed.take().unwrap().1;
+				say(g.engine.as_ref().unwrap(), &id);
+			}
+		});
+	}
+
+	fn arm(&self, engine: &Transfers, when: State, say: Say) {
+		let mut g = self.0.lock().unwrap();
+		(g.engine, g.armed) = (Some(engine.clone()), Some((when, say)));
+	}
+
+	fn done(&self) -> bool {
+		self.0.lock().unwrap().armed.is_none()
+	}
+}
+
+const PAUSED: State = State::Paused(Reason::Paused);
+const CANCELLED: State = State::Failed(Reason::Cancelled);
+
+async fn quick_rig(name: &str, seed: u64) -> (super::s6_files::Rig, [Quick; 2]) {
+	let quick = [Quick::default(), Quick::default()];
+	let q = quick.clone();
+	let r = rig_with(name, seed, move |h, c| {
+		q[0].listen(h);
+		q[1].listen(c);
+	})
+	.await;
+	(r, quick)
+}
+
+/// `resume` the moment `Paused` is told: whoever paused, whoever sends, and with lost packets.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_at_once_is_not_lost() {
+	for (i, up) in [true, false].into_iter().enumerate() {
+		let (r, quick) = quick_rig(&format!("quick{i}"), 930 + i as u64).await;
+		let id = if up {
+			r.c.file("a.bin", 200_000_000);
+			r.up().send(vec![Source::path(r.c.src().join("a.bin"))], "")
+		} else {
+			r.h.file("a.bin", 200_000_000);
+			r.up().fetch("a.bin", false, r.c.saved())
+		};
+		let engines = [r.down(), r.up().clone()];
+		let to = if up { &r.h } else { &r.c };
+		for round in 0..24 {
+			let loss = if round < 12 { 0.0 } else { 0.05 };
+			r.pair
+				.impair(Link::delay_ms(5).rate(40_000, 100).loss(loss));
+			let (pauses, resumes) = (round % 2, round / 2 % 2);
+			let at = to.bytes(&id);
+			until("it runs", LONG, || to.bytes(&id) > at + 500_000).await;
+			quick[resumes].arm(&engines[resumes], PAUSED, |t, id| t.resume(id));
+			engines[pauses].pause(&id);
+			until("it was paused", SOON, || quick[resumes].done()).await;
+			let at = to.bytes(&id);
+			until(&format!("up {up}, round {round}: it goes on"), SOON, || {
+				to.bytes(&id) > at + 300_000
+			})
+			.await;
+		}
+		r.pair.impair(Link::delay_ms(5));
+		r.done(&id, LONG).await;
+		assert_same(&r.c.src(), &r.h.saved());
+		assert_same(&r.h.src(), &r.c.saved());
+		quick.iter().for_each(|q| *q.0.lock().unwrap() = Inner::default());
+	}
+}
+
+/// Several words at once: the last one counts, on both sides.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_word_counts() {
+	let (r, quick) = quick_rig("words", 932).await;
+	r.pair.impair(Link::delay_ms(5).rate(40_000, 100));
+	r.c.file("a.bin", 60_000_000);
+	let source = || vec![Source::path(r.c.src().join("a.bin"))];
+	let mut id = r.up().send(source(), "");
+	let engines = [r.down(), r.up().clone()];
+	let both = |id: &str, s| r.c.is(id, s) && r.h.is(id, s);
+	for round in 0..12 {
+		let t = &engines[round % 2];
+		let runs = |id: &str| r.h.is(id, State::Running) && r.c.is(id, State::Running);
+		until("it runs", SOON, || runs(&id) && r.h.bytes(&id) > 300_000).await;
+		match round / 2 % 6 {
+			0 => {
+				t.pause(&id);
+				t.resume(&id);
+				secs(1).await;
+			}
+			1 => {
+				t.pause(&id);
+				t.resume(&id);
+				t.pause(&id);
+				until("paused", SOON, || both(&id, PAUSED)).await;
+				secs(1).await;
+				assert!(both(&id, PAUSED), "round {round}");
+				t.resume(&id);
+			}
+			2 => {
+				let q = &quick[round % 2];
+				q.arm(t, PAUSED, |t, id| {
+					t.resume(id);
+					t.cancel(id);
+				});
+				t.pause(&id);
+				until("cancelled", SOON, || both(&id, CANCELLED)).await;
+				secs(1).await;
+				assert!(both(&id, CANCELLED), "round {round}");
+				assert!(tree(&r.h.saved()).is_empty());
+				assert!(stored(&r.c.config.state_dir).is_empty());
+				assert!(stored(&r.h.config.state_dir).is_empty());
+				id = r.up().send(source(), "");
+			}
+			3 => {
+				let q = &quick[round % 2];
+				q.arm(t, PAUSED, |t, id| t.cancel(id));
+				t.pause(&id);
+				until("cancelled", SOON, || both(&id, CANCELLED)).await;
+				id = r.up().send(source(), "");
+			}
+			4 => {
+				// The same files sent again are a way to go on, too.
+				t.pause(&id);
+				until("paused", SOON, || r.c.is(&id, PAUSED)).await;
+				assert_eq!(r.up().send(source(), ""), id);
+			}
+			_ => {
+				t.pause(&id);
+				until("paused", SOON, || both(&id, PAUSED)).await;
+				let q = &quick[round % 2];
+				q.arm(t, State::Running, |t, id| t.pause(id));
+				t.resume(&id);
+				until("paused as it began", SOON, || q.done() && both(&id, PAUSED)).await;
+				t.resume(&id);
+			}
+		}
+	}
+	quick.iter().for_each(|q| *q.0.lock().unwrap() = Inner::default());
+}
+
+/// A fetch the other side has not answered yet can be paused and cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_on_its_way_can_be_stopped() {
+	let r = rig("early", 933).await;
+	r.h.file("a.bin", 3_000_000);
+	until("known", SOON, || r.up().peer() == Peer::New).await;
+	r.pair.impair(Link::delay_ms(150));
+	let fetch = || r.up().fetch("a.bin", false, r.c.saved());
+	let id = fetch();
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	r.up().pause(&id);
+	until("paused", SOON, || r.c.is(&id, PAUSED)).await;
+	secs(2).await;
+	assert!(r.c.is(&id, PAUSED) && tree(&r.c.saved()).is_empty());
+	r.up().resume(&id);
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	r.up().cancel(&id);
+	until("cancelled", SOON, || r.c.is(&id, CANCELLED)).await;
+	secs(2).await;
+	assert!(r.c.is(&id, CANCELLED) && tree(&r.c.saved()).is_empty());
+	assert!(stored(&r.c.config.state_dir).is_empty());
+	let id = fetch();
+	r.done(&id, LONG).await;
+}

@@ -225,6 +225,13 @@ pub fn settle(dir: &Path, peer: &str, id: &str, why: Option<Reason>) -> bool {
 	false
 }
 
+/// Its worker begins: whatever stopped the one before is over.
+pub fn runs(dir: &Path, peer: &str, id: &str) {
+	if Job::load(dir, id).is_some_and(|j| j.paused) {
+		Job::update(dir, peer, id, |j| (j.paused, j.why) = (false, None));
+	}
+}
+
 /// Kept until the answer comes, also over a restart.
 pub fn wait_for_answer(dir: &Path, peer: &str, id: &str, folders: &[String]) {
 	Job::update(dir, peer, id, |j| {
