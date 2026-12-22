@@ -42,6 +42,10 @@ sha1 = "0.11"
 # zero round-trips (the Sunshine/Moonlight/Parsec approach). Pure Rust, every target.
 reed-solomon-erasure = { version = "6", default-features = false, features = ["std"] }
 
+# transfer.rs: the free space of the folder files are saved to (statvfs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Host-side virtual gamepad injection on Linux (uinput) + Wayland screen capture
 # via the XDG ScreenCast desktop portal (x11grab can't see a Wayland desktop).
 [target.'cfg(target_os = "linux")'.dependencies]

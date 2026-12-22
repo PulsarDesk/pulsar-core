@@ -31,6 +31,7 @@ pub mod pq;
 mod secret_file;
 pub mod service;
 pub mod totp;
+pub mod transfer;
 pub mod wake;
 pub mod window_capture;
 /// X11 window enumeration + launched-game window lookup (per-window capture target, Linux).

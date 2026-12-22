@@ -585,6 +585,10 @@ pub const FEAT_IR: &str = "ir";
 /// [`DataMsg::HdrMeta`](crate::service::DataMsg::HdrMeta). A host without it never sends HDR:
 /// a client must not expect a 10-bit picture from it.
 pub const FEAT_HDR: &str = "hdr";
+/// Tag byte: a file transfer frame ([`crate::transfer`]). [`parse`] does not know it on purpose: a
+/// caller that sorts media by tag must not take it for some; `Transfers::on_payload` does. (0x08 is
+/// [`crate::pq`]'s, 0x09 and 0x0a are white space to a JSON parser.)
+pub const TAG_XFER: u8 = 0x0b;
 /// Tag byte: a bandwidth-probe packet follows (`adapt::probe::Hdr` + padding). Only sent in
 /// answer to a client's [`DataMsg::ProbeReq`](crate::service::DataMsg::ProbeReq), so a client
 /// that never asks never sees one.

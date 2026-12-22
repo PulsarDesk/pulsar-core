@@ -77,6 +77,10 @@ pub struct DataHandlers {
 	/// this they keep capturing the old size and the stream freezes until reconnect. `None`
 	/// (default, and on Windows — the native path self-heals in `pulsar-capture`) → inert.
 	pub restream: Option<mpsc::Receiver<StreamReq>>,
+	/// The session's file transfers ([`crate::transfer`]). When set, everything about files that
+	/// comes in goes there, old peers' `FileBegin` / `FileChunk` / `FileEnd` included, and
+	/// `on_file` is never called.
+	pub transfers: Option<crate::transfer::Transfers>,
 }
 
 impl Default for DataHandlers {
@@ -84,6 +88,7 @@ impl Default for DataHandlers {
 		Self {
 			outbound: None,
 			restream: None,
+			transfers: None,
 			on_clipboard: Box::new(|_| {}),
 			on_chat: Box::new(|_| {}),
 			on_file: Box::new(|_| {}),
@@ -270,6 +275,13 @@ pub async fn serve_with(
 			(data.on_ds5_media)(&bytes);
 			continue;
 		}
+		if data
+			.transfers
+			.as_ref()
+			.is_some_and(|t| t.on_payload(&bytes))
+		{
+			continue;
+		}
 		match dec(&bytes) {
 			Some(Msg::Ping) => {
 				// Keepalive — refreshes the timeout; reply so the client can time RTT.
@@ -328,12 +340,18 @@ pub async fn serve_with(
 				DataMsg::Chat(s) => (data.on_chat)(s),
 				m @ (DataMsg::FileBegin { .. }
 				| DataMsg::FileChunk { .. }
-				| DataMsg::FileEnd { .. }) => (data.on_file)(m),
+				| DataMsg::FileEnd { .. }) => match &data.transfers {
+					Some(t) => t.on_legacy(m),
+					None => (data.on_file)(m),
+				},
 				m @ (DataMsg::Audio(_) | DataMsg::AudioEnd) => (data.on_audio)(m),
 				// Host→client it's the encode label; client→host it's the controller's JSON
 				// feedback (Phase 0). Anything that isn't a JSON object is ignored.
 				DataMsg::Stats(s) => {
 					if let Some(cs) = ClientStats::parse(&s) {
+						if let Some(t) = &data.transfers {
+							t.stream_suffers(cs.loss);
+						}
 						(data.on_stats)(cs);
 					}
 				}

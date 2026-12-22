@@ -1,0 +1,254 @@
+//! What the threads that read and write files share: their ends of a pipe, stopping, and reports.
+//!
+//! Files are read and written on plain threads, one per transfer and side, so a slow disk never
+//! holds up the session. The queues between them and the network are bounded.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{mpsc as std_mpsc, Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, Notify};
+
+use super::wire::{Control, Problem, Record, Records};
+use super::{Config, Reason, State, Status, PROBLEMS_KEPT};
+
+/// Tells a worker to end, and why.
+#[derive(Default)]
+pub struct Stop {
+	on: AtomicBool,
+	why: Mutex<Option<Reason>>,
+}
+
+impl Stop {
+	/// The first reason counts.
+	pub fn stop(&self, why: Reason) {
+		self.why.lock().unwrap().get_or_insert(why);
+		self.on.store(true, SeqCst);
+	}
+	pub fn on(&self) -> bool {
+		self.on.load(SeqCst)
+	}
+	pub fn why(&self) -> Reason {
+		self.why.lock().unwrap().unwrap_or(Reason::Disconnected)
+	}
+}
+
+/// How a worker's transfer ended, for the pump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+	Done,
+	Stopped(Reason),
+}
+
+/// A worker's end of its pipe.
+pub struct Port {
+	pub out: mpsc::Sender<Vec<u8>>,
+	pub input: std_mpsc::Receiver<Vec<u8>>,
+	/// Segments taken from `input` and dealt with: what opens the receive window.
+	pub used: Arc<AtomicU64>,
+	pub wake: Arc<Notify>,
+	pub stop: Arc<Stop>,
+	pub records: Records,
+}
+
+impl Port {
+	/// Queue records for the peer. Waits while the network is behind.
+	pub fn send(&self, r: Record) -> Result<(), Reason> {
+		let mut bytes = r.encode();
+		loop {
+			if self.stop.on() {
+				return Err(self.stop.why());
+			}
+			match self.out.try_send(bytes) {
+				Ok(()) => {
+					self.wake.notify_one();
+					return Ok(());
+				}
+				// Not a blocking send: nothing may be taken out any more once it is stopped.
+				Err(mpsc::error::TrySendError::Full(b)) => bytes = b,
+				Err(mpsc::error::TrySendError::Closed(_)) => return Err(self.stop.why()),
+			}
+			std::thread::sleep(Duration::from_millis(1));
+		}
+	}
+
+	pub fn control(&self, c: Control) -> Result<(), Reason> {
+		self.send(Record::Control(c))
+	}
+
+	/// The next record; `None` after `wait` without one.
+	pub fn next(&mut self, wait: Duration) -> Result<Option<Record>, Reason> {
+		let end = Instant::now() + wait;
+		loop {
+			if self.stop.on() {
+				return Err(self.stop.why());
+			}
+			if let Some(r) = self.records.next().map_err(|_| Reason::Protocol)? {
+				return Ok(Some(r));
+			}
+			let left = end
+				.saturating_duration_since(Instant::now())
+				.min(Duration::from_millis(100));
+			match self.input.recv_timeout(left) {
+				Ok(bytes) => {
+					self.records.push(&bytes);
+					// Wakes the pump for each quarter of a small window at the latest.
+					if self.used.fetch_add(1, SeqCst) % 64 == 63 {
+						self.wake.notify_one();
+					}
+				}
+				Err(std_mpsc::RecvTimeoutError::Timeout) if Instant::now() < end => {}
+				Err(std_mpsc::RecvTimeoutError::Timeout) => {
+					self.wake.notify_one();
+					return Ok(None);
+				}
+				Err(std_mpsc::RecvTimeoutError::Disconnected) => return Err(self.stop.why()),
+			}
+		}
+	}
+}
+
+/// Collects the state of a transfer and tells the app about it, not too often.
+pub struct Reporter {
+	pub status: Status,
+	config: Config,
+	told: Option<Instant>,
+	/// (time, bytes) for the speed.
+	mark: (Instant, u64),
+}
+
+impl Reporter {
+	pub fn new(config: Config, id: &str, peer: &str, outgoing: bool, name: &str) -> Self {
+		Self {
+			status: Status {
+				id: id.into(),
+				peer: peer.into(),
+				outgoing,
+				name: name.into(),
+				state: State::Waiting,
+				files: 0,
+				bytes: 0,
+				files_total: None,
+				bytes_total: None,
+				bytes_per_s: 0,
+				current: String::new(),
+				problems: Vec::new(),
+				problem_count: 0,
+				links: 0,
+				saved_as: None,
+				confirmed: true,
+			},
+			config,
+			told: None,
+			mark: (Instant::now(), 0),
+		}
+	}
+
+	pub fn set(&mut self, state: State) {
+		if self.status.state != state {
+			if state == State::Running {
+				self.mark = (Instant::now(), self.status.bytes);
+			} else {
+				self.status.bytes_per_s = 0;
+			}
+			self.status.state = state;
+			self.tell();
+		}
+	}
+
+	pub fn tell(&mut self) {
+		self.told = Some(Instant::now());
+		(self.config.on_status)(self.status.clone());
+	}
+
+	/// Something moved: tell at most four times a second.
+	pub fn tick(&mut self) {
+		if self
+			.told
+			.is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+		{
+			return;
+		}
+		let dt = self.mark.0.elapsed();
+		if dt >= Duration::from_secs(1) {
+			let v =
+				(self.status.bytes.saturating_sub(self.mark.1) as f64 / dt.as_secs_f64()) as u64;
+			let old = self.status.bytes_per_s;
+			self.status.bytes_per_s = if old == 0 { v } else { (old * 2 + v) / 3 };
+			self.mark = (Instant::now(), self.status.bytes);
+		}
+		self.tell();
+	}
+
+	pub fn problem(&mut self, p: Problem) {
+		self.status.problem_count += 1;
+		if self.status.problems.len() < PROBLEMS_KEPT {
+			self.status.problems.push(p);
+		}
+	}
+
+	pub fn finish(&mut self, r: Result<(), Reason>) -> End {
+		match r {
+			Ok(()) => {
+				self.set(State::Done);
+				End::Done
+			}
+			Err(why) => {
+				self.set(if why.resumable() {
+					State::Paused(why)
+				} else {
+					State::Failed(why)
+				});
+				End::Stopped(why)
+			}
+		}
+	}
+}
+
+/// The transfers that run in this process, whatever session they belong to: after a quick
+/// reconnect the old session's worker may still hold the partial file.
+static RUNNING: LazyLock<Mutex<HashMap<String, Arc<Stop>>>> = LazyLock::new(Mutex::default);
+
+/// Holds the place of a running transfer.
+pub struct Claim(String);
+
+impl Claim {
+	/// Take over from an older session's worker: it is stopped and waited for.
+	pub fn take(key: String, stop: &Arc<Stop>) -> Result<Self, Reason> {
+		let end = Instant::now() + Duration::from_secs(20);
+		loop {
+			{
+				let mut g = RUNNING.lock().unwrap();
+				match g.get(&key) {
+					Some(old) => old.stop(Reason::Disconnected),
+					None => {
+						g.insert(key.clone(), stop.clone());
+						return Ok(Self(key));
+					}
+				}
+			}
+			if stop.on() {
+				return Err(stop.why());
+			}
+			if Instant::now() > end {
+				return Err(Reason::Busy);
+			}
+			std::thread::sleep(Duration::from_millis(20));
+		}
+	}
+}
+
+impl Drop for Claim {
+	fn drop(&mut self) {
+		RUNNING.lock().unwrap().remove(&self.0);
+	}
+}
+
+#[cfg(test)]
+pub fn test_dir(name: &str) -> std::path::PathBuf {
+	let d = std::env::temp_dir().join(format!("pulsar-xfer-{name}-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&d);
+	std::fs::create_dir_all(&d).unwrap();
+	d
+}
