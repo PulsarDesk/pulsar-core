@@ -353,6 +353,9 @@ pub async fn start_full(
 /// `system_gst`, or when the in-process GStreamer lacks an element, this fails (before the
 /// portal dialog opens, unless `frames` may still serve the stream).
 ///
+/// A failure of the pipeline itself, after the portal gave its stream, is a [`StartError`]
+/// inside the `anyhow::Error` (an unavailable or dismissed portal is not).
+///
 /// An EMPTY `encoder_fragment` = no gst encoder has this codec, only `frames` does.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_full_with_au(
@@ -469,7 +472,8 @@ pub async fn start_full_with_au(
 		}
 	}
 	if let Some(why) = no_gst_path {
-		return Err(frames_err.unwrap_or_else(|| anyhow::anyhow!(why)));
+		let why = frames_err.map_or_else(|| why.to_string(), |e| e.to_string());
+		return Err(StartError::Failed(why).into());
 	}
 
 	// The PipeWire node can lag the portal reply by a moment: retry the pipeline start a
@@ -545,7 +549,8 @@ pub async fn start_full_with_au(
 			}
 		}
 	}
-	Err(last_err.unwrap_or_else(|| anyhow::anyhow!("wayland capture start failed")))
+	let why = last_err.map_or_else(|| "wayland capture start failed".into(), |e| e.to_string());
+	Err(StartError::Failed(why).into())
 }
 
 /// Factory names of a `gst-launch` description that the in-process GStreamer can't make
