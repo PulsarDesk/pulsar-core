@@ -600,9 +600,9 @@ impl Saver {
 					.config
 					.file_mode
 					.unwrap_or(mode | ((mode & 0o444) >> 2));
-				let _ = c
-					.file
-					.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
+				// By name: a PS5 has been seen to take `chmod`, but nobody tried `fchmod` there.
+				let mode = std::fs::Permissions::from_mode(mode & 0o777);
+				let _ = std::fs::set_permissions(&part, mode);
 			}
 		}
 		if flushed {

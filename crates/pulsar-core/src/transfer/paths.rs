@@ -185,6 +185,10 @@ mod tests {
 			"con",
 		] {
 			for r in [WIN, UNIX] {
+				// `probe` never finds the other rules on Windows.
+				if cfg!(windows) && !r.windows {
+					continue;
+				}
 				let l = local_name(n, r);
 				let c: Vec<_> = Path::new(&l).components().collect();
 				assert!(matches!(c[..], [Component::Normal(_)]), "{n:?} -> {l:?}");
