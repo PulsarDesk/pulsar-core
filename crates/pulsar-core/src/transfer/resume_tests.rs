@@ -1,9 +1,10 @@
 //! Going on with a copy whose target lost what was written last: a drive that was pulled out, a
 //! power cut. Sender against receiver, without a network.
 
-use super::update_tests::{get, noise, put, tree, Rig};
+use super::update_tests::{get, noise, put, set_time, tree, Rig};
 use super::work::End;
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 const MIB: usize = 1 << 20;
 
@@ -358,7 +359,7 @@ fn what_was_edited_during_a_pause_stays() {
 /// folders included.
 #[test]
 fn nothing_is_made_without_asking() {
-	use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+	use std::sync::atomic::AtomicI64;
 	let mut r = Rig::new("re-made");
 	for i in 0..300 {
 		std::fs::create_dir_all(r.src(&format!("Game/d{i}/e"))).unwrap();
@@ -535,4 +536,77 @@ fn no_note_without_a_reason() {
 		.keys()
 		.any(|k| k.contains(".pulsar-")));
 	assert_eq!(tree(&dir).len(), 0, "{:?}", tree(&dir).keys());
+}
+
+/// The drive is back under another name for the same folder, and the copy runs there: the note of
+/// before does not take its partial file away.
+#[test]
+#[cfg(unix)]
+fn a_note_leaves_a_copy_alone_that_goes_on_by_another_name() {
+	let mut r = Rig::new("re-alias");
+	put(&r.src("b"), &noise(9 * MIB, 1));
+	r.cut = Some(5 * MIB as u64);
+	let source = || vec![Source::path(r.src("b"))];
+	r.run_from(source(), Existing::NewCopy);
+	let (dir, target, out) = (r.dir.join("state"), r.dir.join("target"), r.dir.join("out"));
+	std::fs::rename(&target, &out).unwrap();
+	let link = r.dir.join("link");
+	let accept = |to: &std::path::Path| -> Config {
+		let (mut c, to) = (r.config.clone(), to.to_path_buf());
+		c.accept = Arc::new(move |_| Ok(to.clone().into()));
+		c
+	};
+	// Its drive is out, and the app has another folder for now.
+	let other = r.dir.join("other");
+	std::fs::create_dir(&other).unwrap();
+	let mut again = Rig::new("re-alias2");
+	(again.id, again.peer, again.cut) = (r.id.clone(), r.peer.clone(), r.cut);
+	again.config = accept(&other);
+	again.run_from(source(), Existing::NewCopy);
+	// Back again, by another name.
+	std::fs::rename(&out, &target).unwrap();
+	if std::os::unix::fs::symlink(&target, &link).is_err() {
+		// (Not on FAT.)
+		return;
+	}
+	let running = Arc::new(std::sync::Mutex::new(None));
+	let (seen, state, at) = (running.clone(), dir.clone(), target.clone());
+	again.config = accept(&link);
+	again.config.before_write = Some(Arc::new(move |w| {
+		if w.len > 0 && seen.lock().unwrap().is_none() {
+			let parts = || tree(&at).keys().filter(|k| k.ends_with(".part")).count();
+			let before = parts();
+			sweep(&state, std::time::Duration::from_secs(3600));
+			*seen.lock().unwrap() = Some((before, parts()));
+		}
+		Ok(())
+	}));
+	again.cut = None;
+	let x = again.run_from(source(), Existing::NewCopy);
+	assert_eq!(*running.lock().unwrap(), Some((1, 1)));
+	assert_eq!(x.rx, End::Done);
+	assert!(get(&target.join("b")) == noise(9 * MIB, 1));
+}
+
+/// The clock was wrong when a copy began (a device without a battery for it), and was set right
+/// since: `sweep` does not take a running copy for one that nobody wants any more.
+#[test]
+fn sweep_leaves_a_running_copy_alone() {
+	let mut r = Rig::new("re-sweep-runs");
+	put(&r.src("b"), &noise(9 * MIB, 1));
+	let (dir, swept) = (r.dir.join("state"), Arc::new(AtomicBool::new(false)));
+	let done = swept.clone();
+	let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+	r.config.before_write = Some(Arc::new(move |w| {
+		if w.len > 0 && !done.swap(true, SeqCst) {
+			for f in std::fs::read_dir(&dir).unwrap().flatten() {
+				set_time(&f.path(), old);
+			}
+			sweep(&dir, std::time::Duration::from_secs(14 * 24 * 3600));
+		}
+		Ok(())
+	}));
+	let x = r.run_from(vec![Source::path(r.src("b"))], Existing::NewCopy);
+	assert!(swept.load(SeqCst));
+	assert_eq!((x.rx, x.r.files), (End::Done, 1), "{:?}", x.r);
 }

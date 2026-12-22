@@ -1223,10 +1223,28 @@ enum Gone {
 	Stuck,
 }
 
-/// Delete a file of ours. A folder or a link of that name is not one.
-fn delete_part(file: &Path) -> Gone {
+/// Are these one folder? A drive may be back under another name, or the app writes it in another way.
+fn same_folder(a: &Path, b: &Path) -> bool {
+	if a == b {
+		return true;
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+		let id = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+		if id(a).is_some_and(|i| id(b) == Some(i)) {
+			return true;
+		}
+	}
+	let real = |p: &Path| std::fs::canonicalize(p).ok();
+	real(a).is_some_and(|r| real(b) == Some(r))
+}
+
+/// Delete a file of ours. A folder or a link of that name is not one. `may` is asked last: a drive
+/// that has to wake up answers after seconds, and a copy may have begun there by then.
+fn delete_part(file: &Path, may: impl Fn() -> bool) -> Gone {
 	let deleted = std::fs::symlink_metadata(file).and_then(|m| {
-		if !m.is_file() {
+		if !m.is_file() || !may() {
 			return Ok(Gone::Missing);
 		}
 		std::fs::remove_file(file).map(|_| Gone::Deleted)
@@ -1247,7 +1265,8 @@ fn delete_log(log: &Path) {
 			folder: h.target.folder,
 			beside: s.top.into_iter().take(16).collect(),
 		};
-		let (small, large) = (delete_part(&part.with_extension("tmp")), delete_part(&part));
+		let delete = |p: &Path| delete_part(p, || true);
+		let (small, large) = (delete(&part.with_extension("tmp")), delete(&part));
 		// The folder may be there, though its drive is not. The large file is missed for sure; a
 		// small one that was begun may have got its name since, and then that is there.
 		let missed = small == Gone::Stuck
@@ -1279,12 +1298,14 @@ pub fn clean_left(dir: &Path) {
 		let read = || serde_json::from_slice::<Left>(&std::fs::read(&note).ok()?).ok();
 		let again = |l: &Left| {
 			// A transfer that began again there uses the file.
-			head_of(&log_path(dir, key)).is_some_and(|(h, _)| h.target.folder == l.folder)
+			let head = head_of(&log_path(dir, key));
+			head.is_some_and(|(h, _)| same_folder(&h.target.folder, &l.folder))
 		};
 		let done = match read() {
 			Some(l) if !again(&l) => {
 				let part = part_path(&l.folder, key);
-				let gone = [delete_part(&part.with_extension("tmp")), delete_part(&part)];
+				let delete = |p: &Path| delete_part(p, || !again(&l));
+				let gone = [delete(&part.with_extension("tmp")), delete(&part)];
 				!gone.contains(&Gone::Stuck)
 					&& (gone.contains(&Gone::Deleted) || l.drive_is_there())
 			}
@@ -1344,6 +1365,8 @@ pub fn sweep(state_dir: &Path, max_age: Duration) {
 		let t = std::fs::metadata(p).and_then(|m| m.modified());
 		t.is_ok_and(|t| t.elapsed().is_ok_and(|e| e > age))
 	};
+	// (By a clock that was wrong when it began, what runs may be as old as anything.)
+	let runs = |peer: &str, id: &str| super::work::in_use(state_dir, peer, id);
 	for l in logs(state_dir) {
 		let ended = head_of(&l).is_none_or(|(_, ended)| ended);
 		let age = if ended {
@@ -1351,12 +1374,12 @@ pub fn sweep(state_dir: &Path, max_age: Duration) {
 		} else {
 			max_age
 		};
-		if old(&l, age) {
+		if old(&l, age) && !head_of(&l).is_some_and(|(h, _)| runs(&h.peer, &h.id)) {
 			delete_log(&l);
 		}
 	}
 	for j in Job::all(state_dir, None) {
-		if old(&Job::file(state_dir, &j.id), max_age) {
+		if old(&Job::file(state_dir, &j.id), max_age) && !runs(&j.peer, &j.id) {
 			Job::remove(state_dir, &j.id);
 		}
 	}

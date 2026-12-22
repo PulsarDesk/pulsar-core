@@ -174,7 +174,10 @@ A copy has up to two partial files, `.pulsar-<key>.part` for a large file and `.
 one of up to 4 MiB; the journal knows whether either was begun. A missing one leaves a note, as the
 empty folder a drive is mounted on looks like a drive that lost it. The note goes when a partial
 file was deleted, when something else the copy saved is seen there, or after 180 days. Nothing but
-regular files of exactly these two names is deleted, whatever a note says.
+regular files of exactly these two names is deleted, whatever a note says. Nothing of a copy that
+runs is deleted either: `sweep` leaves it alone however old its journal looks (a clock that was set
+right meanwhile), and a note is only for a folder the copy is not in now, by whatever name the
+drive came back (`same_folder`).
 
 The next session with the peer starts what is left by itself, except what a user paused or what
 needs something first (`NoSpace`, `NoControl`, ...): `resume` continues those, and
