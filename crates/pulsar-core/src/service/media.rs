@@ -408,6 +408,10 @@ impl FecDecoder {
 
 	/// Remember a received (or already repaired) video datagram.
 	pub fn on_packet(&mut self, seq: u16, rtp: &[u8]) {
+		// No encoder protects a longer one, so it can't be part of a repair.
+		if rtp.len() > FEC_MAX_PACKET {
+			return;
+		}
 		if self.ring.len() >= self.cap {
 			self.ring.pop_front();
 		}
@@ -927,6 +931,10 @@ impl RsFecDecoder {
 	}
 
 	pub fn on_packet(&mut self, seq: u16, rtp: &[u8]) {
+		// No encoder protects a longer one, so it can't be part of a repair.
+		if rtp.len() > FEC_MAX_PACKET {
+			return;
+		}
 		if self.ring.len() >= self.cap {
 			self.ring.pop_front();
 		}
@@ -941,6 +949,10 @@ impl RsFecDecoder {
 	/// repairable. Rebuilt packets are also remembered.
 	pub fn on_parity(&mut self, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
 		let Some(p) = parse_rs_parity(body) else { return Vec::new() };
+		// No encoder makes a longer shard (`rs_parity_frames_m`).
+		if p.shard_len as usize > FEC_MAX_PACKET + 2 {
+			return Vec::new();
+		}
 		self.tick += 1;
 		self.last_ratio = p.m as f32 / p.k as f32;
 		let pos = match self.blocks.iter().position(|b| b.base == p.base_seq && b.k == p.k && b.m == p.m) {
@@ -1293,6 +1305,34 @@ mod send_stats_tests {
 #[cfg(test)]
 mod rs_fec_tests {
 	use super::*;
+
+	#[test]
+	fn oversized_parity_shards_are_not_buffered() {
+		let mut d = RsFecDecoder::default();
+		let body = |shard_len: usize| {
+			let mut b = vec![0u8, 1, 10, 100, 0];
+			b.extend_from_slice(&(shard_len as u16).to_be_bytes());
+			b.resize(RS_HDR + shard_len, 0);
+			b
+		};
+		d.on_parity(&body(FEC_MAX_PACKET + 3));
+		assert!(d.blocks.is_empty());
+		d.on_parity(&body(FEC_MAX_PACKET + 2));
+		assert_eq!(d.blocks.len(), 1);
+	}
+
+	#[test]
+	fn oversized_packets_are_not_remembered() {
+		let (mut rs, mut xor) = (RsFecDecoder::default(), FecDecoder::default());
+		for (seq, len) in [(1, FEC_MAX_PACKET + 1), (2, FEC_MAX_PACKET), (3, 60_000)] {
+			let p = vec![0u8; len];
+			rs.on_packet(seq, &p);
+			xor.on_packet(seq, &p);
+		}
+		let seqs = |r: &std::collections::VecDeque<(u16, Vec<u8>)>| r.iter().map(|(s, _)| *s).collect::<Vec<_>>();
+		assert_eq!(seqs(&rs.ring), [2]);
+		assert_eq!(seqs(&xor.ring), [2]);
+	}
 
 	fn rtp(seq: u16, ts: u32, marker: bool, len: usize) -> Vec<u8> {
 		let mut v = vec![0x80u8, if marker { 0x80 | 96 } else { 96 }, (seq >> 8) as u8, seq as u8];

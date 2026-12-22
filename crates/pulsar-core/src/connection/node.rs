@@ -514,6 +514,8 @@ impl Node {
 		// it outright, so a returning device never sees a prompt. Without a key the first
 		// Register carries no auth and the relay challenges as usual.
 		self.start_port_mapping().await;
+		// A refusal of an earlier attempt must not answer this one.
+		self.inner.lock().await.register_error = None;
 		let mut proof: Option<pulsar_proto::AuthProof> = self.key_only_proof();
 		let mut attempts = 0;
 		{
@@ -591,7 +593,9 @@ impl Node {
 			}
 			// A recorded error refusal (no challenge). Map it to a specific ConnError.
 			return Err(match g.register_error {
+				Some(ErrCode::BadAuth) if g.register_throttled => ConnError::RelayAuthThrottled,
 				Some(ErrCode::BadAuth) => ConnError::RelayAuthFailed,
+				Some(ErrCode::RelayFull) => ConnError::RelayFull,
 				// The relay sends `ErrCode::Protocol` (not `IncompatibleVersion`) for a
 				// version mismatch so pre-`IncompatibleVersion` builds can decode it. Both
 				// mean "update required" during initial registration.

@@ -91,6 +91,13 @@ pub enum ConnError {
 	/// A credential was supplied but the relay rejected it (wrong password or wrong TOTP).
 	#[error("relay authentication failed — wrong password or 2FA code")]
 	RelayAuthFailed,
+	/// The relay does not check logins from this address right now (too many failed ones, maybe
+	/// by somebody else behind the same address). Says nothing about the credential itself.
+	#[error("too many failed relay logins from this address — try again in a few minutes")]
+	RelayAuthThrottled,
+	/// The relay is at a limit and did not register this device.
+	#[error("the relay has too many devices from this address")]
+	RelayFull,
 	/// A password was given but the peer is an older Pulsar without the PAKE session
 	/// auth. The password is NOT sent in that case (a man-in-the-middle relay could read
 	/// it); the user must update the other device (or connect without a password).

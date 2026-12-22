@@ -75,6 +75,8 @@ pub(super) struct Inner {
 	/// `registered` notify and reads this to fail with a specific [`ConnError`]
 	/// instead of a generic `RelayTimeout`. Cleared on a successful `Registered`.
 	pub(super) register_error: Option<ErrCode>,
+	/// `register_error` is a `BadAuth` with [`TOO_MANY_ATTEMPTS`](super::handlers::TOO_MANY_ATTEMPTS).
+	pub(super) register_throttled: bool,
 	pub(super) sessions: HashMap<SessionId, SessionState>,
 	/// In-flight direct-vs-relay latency probes (see `path.rs`).
 	pub(super) probes: HashMap<SessionId, super::path::PathProbe>,

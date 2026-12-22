@@ -28,6 +28,7 @@ pub mod netwatch;
 pub mod overlay_macos;
 pub mod pipeline;
 pub mod pq;
+mod secret_file;
 pub mod service;
 pub mod totp;
 pub mod wake;

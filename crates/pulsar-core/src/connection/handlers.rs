@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The relay's message with `ErrCode::BadAuth` while an address is over its login limit (the
+/// credential was not checked).
+pub(super) const TOO_MANY_ATTEMPTS: &str = "too many attempts, try again later";
+
 impl Node {
 	pub(super) async fn establish_transport(
 		self: &Arc<Self>,
@@ -188,6 +192,9 @@ impl Node {
 				// interactive factors; a key-authenticated one carries None and must NOT
 				// clear the key we already hold.
 				if auth_key.is_some() {
+					// Also use it from now on, so a later re-registration doesn't present the
+					// key it replaces.
+					self.relay_creds.lock().unwrap().key = auth_key.clone();
 					g.issued_key = auth_key;
 				}
 				// A successful registration clears any pending auth challenge.
@@ -365,6 +372,7 @@ impl Node {
 					let mut g = self.inner.lock().await;
 					if g.self_id.is_none() {
 						g.register_error = Some(code);
+						g.register_throttled = message == TOO_MANY_ATTEMPTS;
 						drop(g);
 						self.registered.notify_waiters();
 						self.registered.notify_one();
@@ -396,6 +404,16 @@ impl Node {
 						// once all deployed clients can decode it) needs no client change.
 						drop(g);
 						self.version_error.notify_one();
+					} else if code == ErrCode::BadAuth && message != TOO_MANY_ATTEMPTS {
+						// A heartbeat re-registration sent a password the relay no longer
+						// accepts (the operator changed it). Forget it: sending it again on every
+						// heartbeat would only use up the login limit of this address. The app
+						// asks for the new one on its next go_online.
+						drop(g);
+						tracing::warn!("relay refused the stored password — awaiting app re-login");
+						let mut creds = self.relay_creds.lock().unwrap();
+						creds.password = None;
+						creds.totp = None;
 					}
 				}
 				// The relay evicted us (>TTL outage / relay restart): our id+token

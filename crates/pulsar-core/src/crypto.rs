@@ -180,6 +180,7 @@ impl Identity {
 	pub fn load_or_create(path: impl AsRef<std::path::Path>) -> Self {
 		let path = path.as_ref();
 		let pq = crate::pq::PqIdentity::load_or_create(&Self::pq_path(path));
+		crate::secret_file::tighten(path);
 		if let Ok(bytes) = std::fs::read(path) {
 			if let Ok(b) = <[u8; 32]>::try_from(bytes.as_slice()) {
 				return Self::from_secret_bytes(b).with_pq(pq);
@@ -189,13 +190,8 @@ impl Identity {
 		if let Some(parent) = path.parent() {
 			let _ = std::fs::create_dir_all(parent);
 		}
-		// Best-effort persist; on Unix tighten perms to the owner (it's a secret key).
-		let _ = std::fs::write(path, id.secret_bytes());
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::PermissionsExt;
-			let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-		}
+		// Best-effort persist, readable by the owner only (it's a secret key).
+		let _ = crate::secret_file::write(path, &id.secret_bytes());
 		id
 	}
 

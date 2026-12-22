@@ -377,7 +377,7 @@ async fn ssdp_discover(local_ip: Ipv4Addr) -> Option<String> {
 	let mut buf = [0u8; 2048];
 	loop {
 		let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-		let Ok(Ok((n, _))) = timeout(left, s.recv_from(&mut buf)).await else {
+		let Ok(Ok((n, from))) = timeout(left, s.recv_from(&mut buf)).await else {
 			return None;
 		};
 		let text = String::from_utf8_lossy(&buf[..n]);
@@ -385,7 +385,9 @@ async fn ssdp_discover(local_ip: Ipv4Addr) -> Option<String> {
 			let (k, v) = l.split_once(':')?;
 			k.trim().eq_ignore_ascii_case("location").then(|| v.trim().to_string())
 		});
-		if let Some(loc) = location.filter(|l| l.starts_with("http://")) {
+		// Anyone on the LAN can answer. Only follow a description on the answering device itself,
+		// or the answer could aim our requests at any host (this machine's loopback included).
+		if let Some(loc) = location.filter(|l| is_on_host(l, &from.ip().to_string())) {
 			return Some(loc);
 		}
 	}
@@ -397,8 +399,12 @@ fn wan_service(desc: &str, location: &str) -> Option<(String, String)> {
 		for block in desc.split("<service>").skip(1) {
 			let block = block.split("</service>").next().unwrap_or_default();
 			if tag(block, "serviceType").as_deref() == Some(want) {
-				let control = tag(block, "controlURL")?;
-				return Some((want.to_string(), absolute_url(&control, desc, location)?));
+				let control = absolute_url(&tag(block, "controlURL")?, desc, location)?;
+				// Same rule as the location: the description may not send us to another host.
+				if !is_on_host(&control, &split_url(location)?.0) {
+					return None;
+				}
+				return Some((want.to_string(), control));
 			}
 		}
 	}
@@ -413,6 +419,11 @@ fn absolute_url(url: &str, desc: &str, location: &str) -> Option<String> {
 	let (host, port, _) = split_url(&base)?;
 	let path = if url.starts_with('/') { url.to_string() } else { format!("/{url}") };
 	Some(format!("http://{host}:{port}{path}"))
+}
+
+/// Is `url` an `http://` URL on exactly this host?
+fn is_on_host(url: &str, host: &str) -> bool {
+	split_url(url).is_some_and(|(h, _, _)| h == host)
 }
 
 /// `http://host[:port]/path` → (host, port, path).
@@ -511,11 +522,13 @@ fn dechunk(mut s: &str) -> String {
 	let mut out = String::new();
 	while let Some((size, rest)) = s.split_once("\r\n") {
 		let Ok(n) = usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16) else { break };
-		if n == 0 || rest.len() < n {
+		if n == 0 {
 			break;
 		}
-		out.push_str(&rest[..n]);
-		s = rest[n..].strip_prefix("\r\n").unwrap_or(&rest[n..]);
+		// `None` = too short, or `n` inside a multi-byte character (the body was decoded lossily).
+		let Some((chunk, tail)) = rest.split_at_checked(n) else { break };
+		out.push_str(chunk);
+		s = tail.strip_prefix("\r\n").unwrap_or(tail);
 	}
 	out
 }
@@ -547,6 +560,29 @@ mod tests {
 	#[test]
 	fn chunked_bodies_decode() {
 		assert_eq!(dechunk("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"), "hello world");
+	}
+
+	#[test]
+	fn a_chunk_size_inside_a_character_does_not_panic() {
+		assert_eq!(dechunk("1\r\n\u{fffd}\r\n0\r\n\r\n"), "");
+	}
+
+	/// A hostile "router" on the LAN must not be able to aim our requests at another host.
+	#[test]
+	fn control_urls_on_another_host_are_refused() {
+		let desc = |base: &str, control: &str| {
+			format!(
+				"<root>{base}<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+				 <controlURL>{control}</controlURL></service></root>"
+			)
+		};
+		let loc = "http://192.168.1.66:80/d.xml";
+		assert!(wan_service(&desc("", "http://127.0.0.1:8080/admin"), loc).is_none());
+		assert!(wan_service(&desc("<URLBase>http://127.0.0.1:8080</URLBase>", "/admin"), loc).is_none());
+		assert!(wan_service(&desc("", "http://192.168.1.66:5000/ctl"), loc).is_some());
+		assert!(is_on_host(loc, "192.168.1.66"));
+		assert!(!is_on_host("http://127.0.0.1/", "192.168.1.66"));
+		assert!(!is_on_host("http://192.168.1.66@127.0.0.1/", "192.168.1.66"));
 	}
 
 	#[test]

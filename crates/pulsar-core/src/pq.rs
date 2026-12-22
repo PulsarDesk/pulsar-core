@@ -87,6 +87,7 @@ impl PqIdentity {
 
 	/// Load the seed from `path`, or create + save a new one (0600 on Unix).
 	pub fn load_or_create(path: &Path) -> Self {
+		crate::secret_file::tighten(path);
 		if let Ok(b) = std::fs::read(path) {
 			if let Ok(seed) = <[u8; 32]>::try_from(b.as_slice()) {
 				return Self::from_seed(seed);
@@ -96,12 +97,7 @@ impl PqIdentity {
 		if let Some(parent) = path.parent() {
 			let _ = std::fs::create_dir_all(parent);
 		}
-		let _ = std::fs::write(path, id.seed);
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::PermissionsExt;
-			let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-		}
+		let _ = crate::secret_file::write(path, &id.seed);
 		id
 	}
 
@@ -299,6 +295,10 @@ impl Reassembler {
 		if tag != TAG_PQ || total == 0 || total > MAX_CHUNKS || idx >= total {
 			return None;
 		}
+		// These arrive before the peer has authenticated: buffer only what `chunks` can produce.
+		if !(KIND_OFFER..=KIND_DONE).contains(&kind) || payload.len() > 4 + CHUNK {
+			return None;
+		}
 		let slot = self.parts.entry(kind).or_default();
 		if slot.len() != total as usize {
 			*slot = vec![None; total as usize];
@@ -379,6 +379,25 @@ mod tests {
 		assert_eq!(out, Some((KIND_ANSWER, data)));
 		// An empty message (DONE) is one chunk.
 		assert_eq!(r.push(&chunks(KIND_DONE, &[])[0]), Some((KIND_DONE, vec![])));
+	}
+
+	/// The upgrade runs before any password or approval, so what a peer can make us buffer is
+	/// bounded: only the known kinds, only chunk-sized parts.
+	#[test]
+	fn reassembly_memory_is_bounded() {
+		let mut r = Reassembler::default();
+		for kind in 0..=u8::MAX {
+			for idx in 0..MAX_CHUNKS - 1 {
+				let mut p = vec![TAG_PQ, kind, idx, MAX_CHUNKS];
+				p.resize(60_000, 0);
+				if idx % 2 == 0 {
+					p.truncate(4 + CHUNK);
+				}
+				r.push(&p);
+			}
+		}
+		let held: usize = r.parts.values().flatten().flatten().map(Vec::len).sum();
+		assert!(held <= 4 * MAX_CHUNKS as usize * CHUNK, "{held} bytes held");
 	}
 
 	#[test]

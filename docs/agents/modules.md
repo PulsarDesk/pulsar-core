@@ -77,6 +77,9 @@ Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   official public relay, written without a port because 21116 is implied when an address
   carries none (users can point at a self-hosted/local one, with or without a port);
   `NetworkMode`; `relay_keys` holds the access key each relay issued this device.
+- `secret_file.rs` — writes the identity files and `config.json` readable by the owner only
+  (0600, Unix) and tightens older ones on load. In a setgid, group-only folder (the desktop's
+  machine-wide mode) they get 0660.
 - `input/keytables.rs` + `input/mouse_button.rs` — pure, tested everywhere:
   `CLIENT_KEYS` (every evdev code a client sends; each host table is tested against it), the
   macOS host table `mac_vk` (ISO swap), the Linux host's char → key table builder

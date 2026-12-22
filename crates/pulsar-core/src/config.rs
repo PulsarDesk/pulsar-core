@@ -267,6 +267,8 @@ impl Default for Config {
 impl Config {
 	/// Load from a JSON file, or return defaults if it doesn't exist / is invalid.
 	pub fn load(path: impl AsRef<Path>) -> Self {
+		let path = path.as_ref();
+		crate::secret_file::tighten(path);
 		let mut cfg: Self = std::fs::read_to_string(path)
 			.ok()
 			.and_then(|s| serde_json::from_str(&s).ok())
@@ -343,7 +345,9 @@ impl Config {
 			}
 			None => path.with_extension("tmp"),
 		};
-		std::fs::write(&tmp, json)?;
+		// It holds passwords and relay access keys: owner only, from the start.
+		let _ = std::fs::remove_file(&tmp);
+		crate::secret_file::write(&tmp, json.as_bytes())?;
 		match std::fs::rename(&tmp, path) {
 			Ok(()) => Ok(()),
 			Err(e) => {
