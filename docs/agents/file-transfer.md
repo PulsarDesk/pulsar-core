@@ -181,7 +181,8 @@ with reset code 250, so a waiting transfer holds no place, thread or partial fil
 `State::Waiting` with `Status::question()`; `answer_here` says who is asked. The starter's job keeps
 it, over a new session and a restart of the app; the free functions `question` and `answer` work
 without a connection. No answer means nothing happens. `resume` asks again, `cancel` on either side
-ends it. The question is a method and not a field or a new `State` / `Reason`, because the apps build
+ends it. An answer or `cancel` given through a `Transfers` whose session is over is stored for the next one.
+At most 64 transfers of a peer wait for its user at once; more get `Busy`. The question is a method and not a field or a new `State` / `Reason`, because the apps build
 `Status` themselves and match those enums completely.
 
 **Who may.** A guest updates folders of the host only when the host's app sets `Config::overwrite`;
@@ -208,7 +209,16 @@ change whose time was put back.
 Times are compared as coarsely as the target keeps them, measured with a probe file (10 ms exFAT,
 2 s FAT). A step over 10 ms counts only together with the change time. What stays unseen: a file
 changed *at the target* with its size and time put back, a source without change times whose time
-was put back, and a clock that was wrong while the first copy was made.
+was put back, and a clock that was wrong while the first copy was made. The change time at the target
+says when *anything* about the file changed, so two more stay unseen: a source changed with its time put
+back, when somebody later touched the target's file too (`chmod`, a hard link, restoring a backup);
+and folders that never were copies of each other but whose files got the same fixed time from an
+installer or archive (npm: 1985), where a file of the same size differs and the target's is younger.
+
+That the transfer itself saved a file before a break proves nothing: a power cut can bring the old one
+back, and it may have been written to since. It is looked at like any other. And before a file that
+compared equal gets the source's time, size, times and identity must be what they were before the
+first byte was read; else it is read once more, and left (`Changed`) if it differs.
 
 **Parts of large files.** A changed file over 4 MiB is compared the same way: `Begin {compare: n}`,
 then the receiver tells `Sum {of: n}` for the blocks of its old file, 16 ahead, and the sender
@@ -219,7 +229,8 @@ for a while. The blocks before the first difference are copied when that is foun
 minutes for 100 GB; `Progress` pauses meanwhile.
 
 **Replacing.** The new version is complete, checked and flushed (`sync_data`) under its partial
-name, then renamed over the old one. So whatever interrupts it, a power cut included, there is the
+name, then renamed over the old one, if what is there is still a file as it was before the flush (something
+new, or a link, is `InTheWay`). So whatever interrupts it, a power cut included, there is the
 old file or the new one. Unix permissions stay, the executable bit is added if the source has it.
 
 | Case | What happens |
