@@ -49,7 +49,7 @@ fn assert_updated(from: &Side, to: &Side) {
 }
 
 fn asked(s: &Side, id: &str) -> Option<Question> {
-	s.status(id)?.question()
+	s.status(id)?.question
 }
 
 async fn both_wait(r: &Rig, id: &str) {
@@ -94,7 +94,7 @@ async fn a_sent_folder_waits_for_the_answer_and_is_updated() {
 	r.done(&id, LONG).await;
 	assert_updated(&r.c, &r.h);
 	let s = r.h.status(&id).unwrap();
-	assert_eq!(s.saved_as, Some(r.h.saved().join("Game")));
+	assert_eq!(s.saved_as(), Some(&*r.h.saved().join("Game")));
 	assert_eq!((s.files, s.problem_count), (4, 0));
 	assert_eq!(r.c.status(&id).unwrap().bytes, s.bytes);
 	assert_eq!(
@@ -230,7 +230,7 @@ async fn an_answer_at_once_is_not_lost() {
 		asking(h, c);
 		let tell = c.on_status.clone();
 		c.on_status = Arc::new(move |s| {
-			let q = s.question();
+			let q = s.question.clone();
 			let id = s.id.clone();
 			tell(s);
 			if q.is_some() {

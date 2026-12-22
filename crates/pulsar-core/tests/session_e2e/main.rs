@@ -21,6 +21,7 @@ mod s4_paths;
 mod s5_lost_requests;
 mod s6_files;
 mod s7_update;
+mod s8_transfer;
 mod synth;
 mod world;
 

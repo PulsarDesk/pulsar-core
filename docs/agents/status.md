@@ -2,15 +2,25 @@
 
 Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
-## File transfer — branch `feat/file-transfer`, LOCAL, no app uses it yet (2026-12-22)
+## File transfer: branch `final/release`, LOCAL (2026-12-22)
 
 `transfer/`, design in [file-transfer.md](file-transfer.md). Unit and session_e2e tests pass on
-Linux; Windows, macOS, Android and iOS are type-checked only; the PS5 target was not compiled.
-Next: the apps (hand `Transfers` to `DataHandlers::transfers`, feed it in the client loops, replace
-their own reassembly), then a real folder over Wi-Fi. On branch `feat/transfer-update`: updating a
-folder that exists. An app that wants it sets `Config::existing = Ask`, shows `Status::question()`,
-calls `Transfers::answer`, and on a host sets `Config::overwrite`. Open: whether large copies may use the
-official relay.
+Linux, the transfer unit tests also natively on Windows ARM64; macOS, Android, iOS and the PS5's
+target are type-checked only. Never tried on a real drive that is pulled out, on real Wi-Fi, or with
+Android's documents.
+
+The relay's data limit needs a pulsar-proto with `SessionExt` and a relay that sends it (local
+branches `final/session-total`). Order: pulsar-proto, then the relay (`cargo update -p
+pulsar-proto`), any time before or after this crate. Once the relay is in `Cargo.lock` here, take
+the `#[ignore]` off `s8_transfer::the_relay_itself_tells_its_limit`.
+
+Next: the apps move to the API below.
+
+- `accept` returns a `Target` (`path.into()`), and is asked for fetches and for each time a copy
+  goes on: use `offer.target` / `offer.target_or(&folder)`.
+- `Status::question` is a field, and `Status::saved_as()` a method (first of `saved`).
+- `before_write` takes a `&Write` and answers with a `Reason`.
+- `Source` has no public fields; new: `Source::tree`, `key`, `Config::restore`.
 
 ## Pen + multi-touch — branch `parity/pen-touch`, LOCAL, untested on hardware
 

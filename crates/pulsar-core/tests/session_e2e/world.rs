@@ -166,6 +166,8 @@ struct State {
 	/// Byte strings that must never cross the wire in the clear, and how often one did.
 	secrets: Vec<Vec<u8>>,
 	leaks: u64,
+	/// See [`World::tell_total`].
+	totals: HashMap<usize, u64>,
 }
 
 struct Shared {
@@ -331,6 +333,15 @@ impl World {
 		}
 	}
 
+	/// What the relay tells this node about how many bytes a session may have, whatever version of
+	/// `pulsar-relay` the tests are built with; 0 = nothing, like an older one.
+	pub fn tell_total(&self, node: End, bytes: u64) {
+		let End::Node(i) = node else {
+			panic!("not a node")
+		};
+		self.shared.state.lock().unwrap().totals.insert(i, bytes);
+	}
+
 	/// Watch the wire for this text (see [`World::leaks`]).
 	pub fn secret(&self, s: &str) {
 		self.shared
@@ -391,13 +402,25 @@ impl Shared {
 		let mut st = self.state.lock().unwrap();
 		let to = st.nodes[idx].real;
 		if from == self.relay {
+			let mut told = data.to_vec();
+			if let Some(total) = st.totals.get(&idx) {
+				use pulsar_core::proto::{decode, encode, RelayMsg};
+				if let Ok(m @ (RelayMsg::PeerFound { .. } | RelayMsg::Incoming { .. })) =
+					decode(data)
+				{
+					told = encode(&m);
+					if *total > 0 {
+						told.extend(total.to_le_bytes());
+					}
+				}
+			}
 			self.cross(
 				&mut st,
 				End::Relay,
 				End::Node(idx),
 				self.front.clone(),
 				to,
-				data,
+				&told,
 			);
 		} else if let Some(i) = st.nodes.iter().position(|n| n.real == from) {
 			let via = st.nodes[i].map.sock.clone();

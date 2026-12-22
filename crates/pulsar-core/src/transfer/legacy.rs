@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, Notify};
 
-use super::receiver::{disk, free_name, Numbers, SPARE};
+use super::receiver::{disk, free_name, may_write, target_error, Numbers, SPARE};
+use super::source::{Kind, Opened};
 use super::work::{End, Reporter, Stop};
-use super::{paths, sender, Config, Offer, Reason, Source, State};
+use super::{paths, sender, Config, Offer, Reason, Source, State, Target};
 use crate::service::DataMsg;
 
 /// What every old version sends and takes: larger chunks do not fit a datagram as JSON.
@@ -38,7 +39,7 @@ pub fn send(
 	id: &str,
 	peer: &str,
 	name: &str,
-	sources: Vec<Source>,
+	sources: Result<Vec<Source>, Reason>,
 	config: Config,
 	out: mpsc::Sender<DataMsg>,
 	wake: Arc<Notify>,
@@ -46,7 +47,7 @@ pub fn send(
 ) -> End {
 	let mut report = Reporter::new(config, id, peer, true, name);
 	report.status.confirmed = false;
-	let r = send_all(sources, &out, &wake, &stop, &mut report);
+	let r = sources.and_then(|s| send_all(s, &out, &wake, &stop, &mut report));
 	report.finish(r)
 }
 
@@ -59,11 +60,11 @@ fn send_all(
 ) -> Result<(), Reason> {
 	let mut files = Vec::new();
 	for s in &sources {
-		let m = std::fs::metadata(&s.path).map_err(|_| Reason::NotFound)?;
-		if m.is_dir() {
+		let about = s.root().about(true).map_err(|_| Reason::NotFound)?;
+		if about.kind == Kind::Folder {
 			return Err(Reason::PeerTooOld);
 		}
-		files.push((s, m.len()));
+		files.push((s, about.size));
 	}
 	(report.status.files_total, report.status.bytes_total) = (
 		Some(files.len() as u64),
@@ -87,7 +88,7 @@ fn send_all(
 	for (s, size) in files {
 		let name = sender::name_of(s);
 		report.status.current.clone_from(&name);
-		let mut file = File::open(&s.path).map_err(|_| Reason::Unreadable)?;
+		let (mut file, about): (Opened, _) = s.root().open().map_err(|_| Reason::Unreadable)?;
 		let id = NEXT_ID.fetch_add(1, Relaxed);
 		put(DataMsg::FileBegin {
 			id,
@@ -110,6 +111,9 @@ fn send_all(
 			report.status.bytes += want;
 			report.tick();
 		}
+		if about.size != size || !file.still(&about) {
+			return Err(Reason::Changed);
+		}
 		put(DataMsg::FileEnd { id })?;
 		report.status.files += 1;
 	}
@@ -122,6 +126,9 @@ enum In {
 	Cancel(String),
 }
 
+/// Tells the old peer why its file was not taken.
+pub type Answer = Box<dyn Fn(Reason) + Send>;
+
 /// The way to [`receive`]. Its thread ends with it.
 pub struct Input {
 	tx: std_mpsc::Sender<In>,
@@ -129,13 +136,13 @@ pub struct Input {
 }
 
 impl Input {
-	pub fn start(peer: String, config: Config, fetches: Fetches) -> Self {
+	pub fn start(peer: String, config: Config, fetches: Fetches, answer: Answer) -> Self {
 		let (tx, rx) = std_mpsc::channel();
 		let waiting = Arc::new(AtomicUsize::new(0));
 		let w = waiting.clone();
 		let _ = std::thread::Builder::new()
 			.name("xfer-old".into())
-			.spawn(move || receive(peer, config, fetches, rx, w));
+			.spawn(move || receive(peer, config, fetches, answer, rx, w));
 		Self { tx, waiting }
 	}
 
@@ -175,6 +182,7 @@ fn receive(
 	peer: String,
 	config: Config,
 	fetches: Fetches,
+	answer: Answer,
 	input: std_mpsc::Receiver<In>,
 	waiting: Arc<AtomicUsize>,
 ) {
@@ -184,6 +192,7 @@ fn receive(
 		open: HashMap::new(),
 		early: VecDeque::new(),
 		fetches,
+		answer,
 		numbers: Numbers::new(),
 	};
 	loop {
@@ -214,7 +223,9 @@ fn receive(
 
 struct Open {
 	report: Reporter,
-	root: PathBuf,
+	/// We asked for it.
+	fetched: bool,
+	target: Target,
 	name: String,
 	part: PathBuf,
 	/// Closed while other transfers need the handle.
@@ -283,6 +294,7 @@ struct Receiver {
 	/// Pieces that overtook their beginning.
 	early: VecDeque<(u32, u32, Vec<u8>)>,
 	fetches: Fetches,
+	answer: Answer,
 	numbers: Numbers,
 }
 
@@ -292,7 +304,7 @@ impl Receiver {
 			let ids: Vec<u32> = self.open.keys().copied().collect();
 			ids.into_iter()
 				.for_each(|k| self.over(k, Err(Reason::NoControl)));
-			// An old peer gets no answer from here and takes its file for sent: the app may tell it.
+			// Without an answer an old peer takes its file for sent.
 			if let DataMsg::FileBegin { name, .. } = m {
 				let id = super::store::new_id();
 				Reporter::new(
@@ -303,6 +315,7 @@ impl Receiver {
 					&plain_name(&name),
 				)
 				.set(State::Failed(Reason::NoControl));
+				(self.answer)(Reason::NoControl);
 			}
 			return;
 		}
@@ -349,19 +362,23 @@ impl Receiver {
 			.as_ref()
 			.map_or_else(super::store::new_id, |f| f.id.clone());
 		let mut report = Reporter::new(self.config.clone(), &key, &self.peer, false, &name);
-		let start = || -> Result<(PathBuf, PathBuf, File), Reason> {
-			let root = match fetch {
-				Some(f) => f.into,
-				None => (self.config.accept)(&Offer {
-					requested: false,
-					name: name.clone(),
-					folder: false,
-					dest: String::new(),
-				})?,
-			};
-			std::fs::create_dir_all(&root).map_err(|e| disk(&e))?;
+		let fetched = fetch.is_some();
+		let start = || -> Result<(Target, PathBuf, File), Reason> {
+			let target = (self.config.accept)(&Offer {
+				id: key.clone(),
+				peer: self.peer.clone(),
+				requested: fetched,
+				going_on: false,
+				target: fetch.map(|f| f.into.into()),
+				name: name.clone(),
+				folder: false,
+				dest: String::new(),
+			})?;
+			let root = &target.folder;
+			may_write(&self.config, &self.peer, &key, &target, root, 0)?;
+			std::fs::create_dir_all(root).map_err(|e| target_error(&e))?;
 			let coming: u128 = self.open.values().map(|t| t.left() as u128).sum();
-			if (self.config.free_space)(&root)
+			if (self.config.free_space)(root)
 				.is_some_and(|f| size as u128 + coming > f.saturating_sub(SPARE) as u128)
 			{
 				return Err(Reason::NoSpace);
@@ -374,23 +391,28 @@ impl Receiver {
 				.write(true)
 				.create_new(true)
 				.open(&part)
-				.map_err(|e| disk(&e))?;
-			Ok((root, part, file))
+				.map_err(|e| target_error(&e))?;
+			Ok((target, part, file))
 		};
-		let (root, part, file) = match start() {
+		let (target, part, file) = match start() {
 			Ok(x) => x,
 			Err(why) => {
 				report.set(State::Failed(why));
+				if !fetched {
+					(self.answer)(why);
+				}
 				return;
 			}
 		};
 		(report.status.files_total, report.status.bytes_total) = (Some(1), Some(size));
 		report.status.current.clone_from(&name);
+		report.status.folder = Some(target.folder.clone());
 		report.set(State::Running);
 		self.spare_handle();
 		let t = Open {
 			report,
-			root,
+			fetched,
+			target,
 			name,
 			part,
 			file: Some(file),
@@ -448,11 +470,13 @@ impl Receiver {
 		let Some(at) = t.place(index, data.len() as u64) else {
 			return;
 		};
-		let hook = &self.config.before_write;
+		let (config, peer, key) = (&self.config, &self.peer, t.report.status.id.clone());
+		let may = |t: &Open, len| may_write(config, peer, &key, &t.target, &t.part, len);
+		if let Err(why) = may(t, data.len() as u64) {
+			self.over(id, Err(why));
+			return;
+		}
 		let mut write = || -> std::io::Result<()> {
-			if let Some(f) = hook {
-				f(data.len())?;
-			}
 			if t.file.is_none() {
 				t.file = Some(File::options().write(true).open(&t.part)?);
 			}
@@ -461,7 +485,8 @@ impl Receiver {
 			f.write_all(data)
 		};
 		if let Err(e) = write() {
-			let why = disk(&e);
+			// Perhaps the app knows better.
+			let why = may(t, 0).err().unwrap_or_else(|| disk(&e));
 			self.over(id, Err(why));
 			return;
 		}
@@ -499,19 +524,32 @@ impl Receiver {
 			let _ = std::fs::set_permissions(&t.part, mode);
 		}
 		let r = r.and_then(|()| {
-			free_name(&t.root, "", &t.name, false, &mut self.numbers, |p| {
-				std::fs::rename(&t.part, p)
-			})
+			let peer = &self.peer;
+			may_write(
+				&self.config,
+				peer,
+				&t.report.status.id,
+				&t.target,
+				&t.part,
+				0,
+			)?;
+			let rename = |p: &Path| std::fs::rename(&t.part, p);
+			let root = &t.target.folder;
+			let here = free_name(root, "", &t.name, false, &mut self.numbers, rename);
+			here.map_err(|e| disk(&e))
 		});
 		match r {
 			Ok(here) => {
-				t.report.status.saved_as = Some(t.root.join(here));
+				t.report.saved(t.target.folder.join(here));
 				t.report.status.files = 1;
 				t.report.set(State::Done);
 			}
 			Err(why) => {
 				remove(&t.part);
 				t.report.set(State::Failed(why));
+				if !t.fetched {
+					(self.answer)(why);
+				}
 			}
 		}
 	}
@@ -549,7 +587,7 @@ mod tests {
 		let dir = test_dir(name);
 		let mut config = Config::new(dir.join("state"));
 		let to = dir.clone();
-		config.accept = Arc::new(move |_| Ok(to.clone()));
+		config.accept = Arc::new(move |_| Ok(to.clone().into()));
 		let seen = Arc::new(Mutex::new(Vec::new()));
 		let s = seen.clone();
 		config.on_status = Arc::new(move |x| s.lock().unwrap().push(x));
@@ -558,6 +596,7 @@ mod tests {
 			config,
 			open: HashMap::new(),
 			early: VecDeque::new(),
+			answer: Box::new(|_| {}),
 			fetches: Fetches::default(),
 			numbers: Numbers::new(),
 		};

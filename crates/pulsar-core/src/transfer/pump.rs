@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::SeqCst};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, Notify};
@@ -14,12 +14,12 @@ use super::legacy::{self, Fetch, Fetches};
 use super::pipe::{Rtt, Rx, Tx, Us};
 use super::receiver::{self, Incoming};
 use super::sender::{self, Outgoing};
-use super::store::{self, hex, Job, What};
+use super::store::{self, hex, Job, Kept, Progress, What};
 use super::wire::{Control, Frame, Record, Records, ASKED, TAG_XFER, VERSION};
-use super::work::{Asked, End, Port, Reporter, Stop};
-use super::{paths, Config, Existing, Reason, Source, State};
+use super::work::{self, Asked, End, Port, Stop};
+use super::{paths, Config, Existing, Reason, Source, State, Status};
 use crate::connection::{Session, SessionSender};
-use crate::service::{send_data_via, DataMsg};
+use crate::service::{send_data_via, DataMsg, FsEntry};
 
 /// Segments a peer may have on their way to us per transfer (4.6 MB).
 const WINDOW: u64 = 4096;
@@ -39,6 +39,16 @@ const PEER_ASKS: usize = 64;
 const QUEUED: usize = 128 * 1024;
 /// How long a peer is asked whether it knows this protocol before it counts as old.
 const OLD_AFTER: Us = 4_000_000;
+/// A peer that says nothing for this long, though something waits for it, is not there. (The session
+/// itself may live on: a host that wants the password again, a link that is down.)
+const AWAY_AFTER: Us = 30_000_000;
+/// What waits to be sent and may not is told so after this long. Control often comes a moment after
+/// the session.
+const DENIED_AFTER: Us = 5_000_000;
+/// What an old client is told that has no control. The apps know this text and translate it.
+const NO_CONTROL: &str = "No permission: the other device has not given you control";
+/// ... once for all files it sends together.
+const TOLD_AGAIN: Us = 2_000_000;
 /// Old protocol: chunks per millisecond (8 MB/s of file, four times that on the wire).
 const OLD_CHUNKS_PER_MS: f64 = 4.0;
 /// ... and at once: they are 8 KB datagrams, and nothing repairs a full socket buffer there.
@@ -64,12 +74,48 @@ enum Cmd {
 	Answer(String, Existing),
 	/// The video of this session lost this share of its packets.
 	StreamSuffers(f64),
+	/// Another session with this peer is over: go on with what it left.
+	Adopt,
+	/// A file of an old peer was not taken.
+	TellOld(Reason),
 }
 
+#[derive(Clone)]
 struct Start {
 	job: Job,
-	/// For a send.
-	sources: Vec<Source>,
+	/// For a send. `None`: as the job says.
+	sources: Option<Vec<Source>>,
+}
+
+/// The engines that run in this process. (Weak: an engine ends with its app's last handle.)
+struct Running {
+	number: u64,
+	dir: PathBuf,
+	key: String,
+	cmds: mpsc::WeakUnboundedSender<Cmd>,
+	wake: Arc<Notify>,
+}
+
+static ENGINES: Mutex<Vec<Running>> = Mutex::new(Vec::new());
+
+/// Hand something to the newest other engine for this peer, if there is one.
+fn hand_over(config: &Config, key: &str, c: Cmd) -> Result<(), Cmd> {
+	let mut c = c;
+	let g = ENGINES.lock().unwrap();
+	let same = |r: &&Running| r.dir == config.state_dir && r.key == key;
+	for r in g.iter().rev().filter(same) {
+		let Some(cmds) = r.cmds.upgrade() else {
+			continue;
+		};
+		match cmds.send(c) {
+			Ok(()) => {
+				r.wake.notify_one();
+				return Ok(());
+			}
+			Err(e) => c = e.0,
+		}
+	}
+	Err(c)
 }
 
 struct Shared {
@@ -81,6 +127,8 @@ struct Shared {
 	peer: Arc<AtomicU8>,
 	key: String,
 	config: Config,
+	/// The other side asks for a password, or refuses us.
+	locks: Arc<AtomicBool>,
 }
 
 impl Drop for Shared {
@@ -104,13 +152,39 @@ impl std::fmt::Debug for Transfers {
 impl Transfers {
 	/// Start the engine on an ACCEPTED session, and go on with what was left unfinished with this
 	/// peer.
-	pub async fn start(session: &Session, config: Config) -> Self {
+	pub async fn start(session: &Session, mut config: Config) -> Self {
 		// A peer without an identity gets one for this session: nobody else can go on with its files.
 		let key = hex(&session.peer_pubkey().await.unwrap_or_else(rand::random));
 		let (inbound, inbound_rx) = mpsc::channel(INBOUND);
 		let (cmds, cmds_rx) = mpsc::unbounded_channel();
 		let wake = Arc::new(Notify::new());
 		let peer = Arc::new(AtomicU8::new(Peer::Unknown as u8));
+		// What the app was told last of each transfer: what is told next goes on from there.
+		let last: Arc<Mutex<HashMap<String, Status>>> = Arc::default();
+		let (seen, tell) = (last.clone(), config.on_status.clone());
+		config.on_status = Arc::new(move |s| {
+			{
+				let mut g = seen.lock().unwrap();
+				match s.state {
+					State::Done | State::Failed(_) => {
+						g.remove(&s.id);
+					}
+					_ => {
+						g.insert(s.id.clone(), s.clone());
+					}
+				}
+			}
+			tell(s);
+		});
+		let number = rand::random();
+		let locks: Arc<AtomicBool> = Arc::default();
+		ENGINES.lock().unwrap().push(Running {
+			number,
+			dir: config.state_dir.clone(),
+			key: key.clone(),
+			cmds: cmds.downgrade(),
+			wake: wake.clone(),
+		});
 		let shared = Shared {
 			inbound,
 			cmds,
@@ -120,6 +194,7 @@ impl Transfers {
 			peer: peer.clone(),
 			key: key.clone(),
 			config: config.clone(),
+			locks: locks.clone(),
 		};
 		let (ended_tx, ended) = mpsc::unbounded_channel();
 		let pump = Pump {
@@ -157,6 +232,20 @@ impl Transfers {
 			asking: HashSet::new(),
 			old_out: None,
 			old_credit: (0.0, 0),
+			number,
+			last,
+			relay: Relay::default(),
+			copied: 0,
+			noted: 0,
+			shares: HashMap::new(),
+			last_frame: 0,
+			locks,
+			locked: None,
+			away: false,
+			adopt_at: None,
+			waits_since: None,
+			denied_since: None,
+			old_answer: None,
 			fetches: shared.fetches.clone(),
 		};
 		tokio::spawn(pump.run());
@@ -179,24 +268,17 @@ impl Transfers {
 			[one] => sender::name_of(one),
 			[first, ..] => format!("{} (+{})", sender::name_of(first), sources.len() - 1),
 		};
-		// A filter cannot be stored, and must not get lost. The number of an open file means another
-		// file later. Such a send does not survive its session.
-		let lasting = sources
-			.iter()
-			.all(|s| s.filter.is_none() && !store::is_descriptor(&s.path));
+		let kept: Vec<Kept> = sources.iter().map(Kept::new).collect();
+		// The number of an open file means another file later: such a send does not survive its
+		// session, unless the app can open it anew.
+		let lasting = sources.iter().all(|s| !s.descriptor() || s.key.is_some());
+		// What cannot be told apart is not the same.
+		let again = lasting && kept.iter().all(|k| !k.bound || k.key.is_some());
 		let what = What::Send {
-			sources: sources
-				.iter()
-				.map(|s| {
-					(
-						std::path::absolute(&s.path).unwrap_or_else(|_| s.path.clone()),
-						s.name.clone(),
-					)
-				})
-				.collect(),
+			sources: kept,
 			dest: dest.into(),
 		};
-		self.begin(name, what, sources, lasting, existing)
+		self.begin(name, what, Some(sources), (lasting, again), existing)
 	}
 
 	/// Get a file, or a `folder`, of the other side, as its file manager names it, into the folder
@@ -226,8 +308,8 @@ impl Transfers {
 				into: into.into(),
 				folder,
 			},
-			Vec::new(),
-			true,
+			None,
+			(true, true),
 			existing,
 		)
 	}
@@ -236,8 +318,9 @@ impl Transfers {
 		&self,
 		name: String,
 		what: What,
-		sources: Vec<Source>,
-		lasting: bool,
+		sources: Option<Vec<Source>>,
+		// Is it stored, and may it be one that is stored already?
+		(lasting, again): (bool, bool),
 		existing: Existing,
 	) -> String {
 		let dir = &self.0.config.state_dir;
@@ -245,14 +328,17 @@ impl Transfers {
 			.into_iter()
 			.find(|j| j.what == what && !j.dropped);
 		let mut job = old
-			.filter(|_| lasting)
+			.filter(|_| again)
 			.unwrap_or_else(|| Job::new(self.0.key.clone(), name, what));
 		// (`begun`: whoever asks anew has the files at hand, and any peer will do.)
-		(job.paused, job.why, job.begun) = (false, None, false);
+		(job.paused, job.why, job.begun, job.relayed) = (false, None, false, 0);
 		job.existing = existing;
 		job.asked.clear();
 		if lasting {
 			job.save(dir);
+			if let Some(s) = &sources {
+				store::keep(dir, &job.id, s.clone());
+			}
 		}
 		let id = job.id.clone();
 		Asked::take(&self.0.key, &id);
@@ -285,7 +371,7 @@ impl Transfers {
 		self.command(Cmd::Cancel(id.into()));
 	}
 
-	/// Answer a transfer that waits with a [question](super::Status::question): it goes on that
+	/// Answer a transfer that waits with a [question](Status::question): it goes on that
 	/// way, in the next session if this one is over. ([`Existing::Ask`] asks once more.) `false`:
 	/// it is not waiting for an answer here. To answer "no", [`cancel`](Self::cancel) it.
 	pub fn answer(&self, id: &str, existing: Existing) -> bool {
@@ -309,13 +395,32 @@ impl Transfers {
 	/// Hand in a session payload. `false`: it is not about files, go on with it. Never blocks.
 	pub fn on_payload(&self, payload: &[u8]) -> bool {
 		if payload.first() != Some(&TAG_XFER) {
+			self.notice(payload);
 			return false;
 		}
+		self.0.locks.store(false, SeqCst);
 		// Full: dropped like on the network, and repaired like there.
 		if self.0.inbound.try_send(payload.to_vec()).is_ok() {
 			self.0.wake.notify_one();
 		}
 		true
+	}
+
+	/// A host that asks for the password again does not serve this session: copies would wait for
+	/// ever. (One such message may only be late.)
+	fn notice(&self, payload: &[u8]) {
+		let asks = matches!(payload, br#""NeedPassword""# | br#""Denied""#);
+		let was = self.0.locks.load(SeqCst);
+		// Said only in a session that is served.
+		let serves = || {
+			payload.first().is_some_and(|b| *b < b' ')
+				|| matches!(payload, br#""Ok""# | br#""Pong""#)
+				|| payload.starts_with(br#"{"Data""#)
+		};
+		if asks && !was || was && serves() {
+			self.0.locks.store(asks, SeqCst);
+			self.0.wake.notify_one();
+		}
 	}
 
 	/// Hand in a `FileBegin`, `FileChunk` or `FileEnd` of an old peer. Never blocks.
@@ -331,7 +436,15 @@ impl Transfers {
 			.lock()
 			.unwrap()
 			.get_or_insert_with(|| {
-				legacy::Input::start(s.key.clone(), s.config.clone(), s.fetches.clone())
+				let (cmds, wake) = (s.cmds.downgrade(), s.wake.clone());
+				let answer = move |why| {
+					if let Some(c) = cmds.upgrade() {
+						let _ = c.send(Cmd::TellOld(why));
+						wake.notify_one();
+					}
+				};
+				let (key, config) = (s.key.clone(), s.config.clone());
+				legacy::Input::start(key, config, s.fetches.clone(), Box::new(answer))
 			})
 			.msg(m);
 	}
@@ -380,7 +493,73 @@ struct Reset {
 	left: u32,
 }
 
+/// What the relay lets through in all, and what it has counted for this session: everything that
+/// was sent to it from both ends.
+#[derive(Clone, Copy, Debug, Default)]
+struct Relay {
+	/// Bytes, 0 = not known. As this side was told, and the other.
+	ours: u64,
+	theirs: u64,
+	sent: u64,
+	received: u64,
+	/// What the other side says it has sent. More than what arrived, as some gets lost.
+	peer_sent: u64,
+	/// The session goes through it now.
+	on: bool,
+	/// When the other side was told last.
+	told: Us,
+}
+
+impl Relay {
+	fn limit(&self) -> u64 {
+		match (self.ours, self.theirs) {
+			(0, l) | (l, 0) => l,
+			(a, b) => a.min(b),
+		}
+	}
+
+	/// How much there may be when copies stop. The relay drops the whole session at its limit, so
+	/// a quarter is left for the picture and sound.
+	fn share(&self) -> u64 {
+		let l = self.limit();
+		l - l / 4
+	}
+
+	fn used(&self) -> u64 {
+		self.sent + self.received.max(self.peer_sent)
+	}
+
+	fn spent(&self) -> bool {
+		self.on && self.limit() > 0 && self.used() >= self.share()
+	}
+}
+
 struct Pump {
+	number: u64,
+	last: Arc<Mutex<HashMap<String, Status>>>,
+	relay: Relay,
+	/// Bytes of copies that went through the relay in this session.
+	copied: u64,
+	/// When that was written down.
+	noted: Us,
+	/// Of what this side started: `copied` when it began here, and what it had used up in earlier
+	/// sessions since the user started or continued it.
+	shares: HashMap<String, (u64, u64)>,
+	/// When the peer's engine last said anything.
+	last_frame: Us,
+	/// Does the other side ask for a password, by the last thing it said? And since when.
+	locks: Arc<AtomicBool>,
+	locked: Option<Us>,
+	/// The peer's engine is not there; it is asked now and then.
+	away: bool,
+	/// Look for stored transfers then.
+	adopt_at: Option<Us>,
+	/// Something waits since then for a peer that has not said what it is, or is too old for it.
+	waits_since: Option<Us>,
+	/// Something waits since then, and we may not send.
+	denied_since: Option<Us>,
+	/// What an old peer was told last, and when a file last was refused for that.
+	old_answer: Option<(Reason, Us)>,
 	sender: SessionSender,
 	config: Config,
 	key: String,
@@ -445,30 +624,15 @@ impl Pump {
 	}
 
 	async fn run(mut self) {
-		for job in Job::all(&self.config.state_dir, Some(&self.key)) {
-			if job.paused {
-				if let Some(q) = store::question(&self.config.state_dir, &job.id) {
-					// It still waits for an answer.
-					let outgoing = matches!(job.what, What::Send { .. });
-					Asked {
-						question: q,
-						name: job.name.clone(),
-						outgoing,
-					}
-					.set(&self.key, &job.id);
-					self.tell(&job, State::Waiting);
-				}
-				continue;
-			}
-			let sources = sources_of(&job);
-			self.enqueue(Start { job, sources });
-		}
+		self.take_stock(true).await;
 		while self.step().await.is_ok() {}
 		for p in &self.pipes {
 			if let Some(w) = &p.worker {
 				w.stop.stop(Reason::Disconnected);
 			}
 		}
+		ENGINES.lock().unwrap().retain(|r| r.number != self.number);
+		self.note_shares();
 		// What the user said just now counts, though nobody is there to hear it.
 		self.cmds.close();
 		let answers = std::mem::take(&mut self.answers);
@@ -494,15 +658,118 @@ impl Pump {
 				self.tell(&self.job_of(id, &a), State::Paused(Reason::Disconnected));
 			}
 		}
-		for s in std::mem::take(&mut self.waiting) {
-			if !s.job.dropped {
-				self.tell(&s.job, State::Paused(Reason::Disconnected));
+		self.unqueue_all(Reason::Disconnected, true);
+		// Another window on the same host goes on with it.
+		let _ = hand_over(&self.config, &self.key, Cmd::Adopt);
+	}
+
+	/// Tell the app what is unfinished with this peer, and go on with what may. `all`: also with what
+	/// runs in another session, which may be dead already.
+	async fn take_stock(&mut self, all: bool) {
+		let (dir, key) = (self.config.state_dir.clone(), self.key.clone());
+		let look = move || {
+			store::clean_left(&dir);
+			let jobs = Job::all(&dir, Some(&key));
+			let left = store::stored_for(&dir, Some(&key));
+			let elsewhere = |s: &store::Stored| work::running(&dir, &key, &s.id);
+			let left: Vec<_> = left.into_iter().filter(|s| !elsewhere(s)).collect();
+			(jobs, left)
+		};
+		let (jobs, left) = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+		for s in left {
+			if let Some(question) = s.question.clone() {
+				// It still waits for an answer.
+				Asked {
+					question,
+					name: s.name.clone(),
+					outgoing: s.outgoing,
+				}
+				.set(&self.key, &s.id);
+			}
+			let ours = jobs.iter().any(|j| j.id == s.id);
+			if ours && !s.paused {
+				// Told below, that it waits.
+				let mut g = self.last.lock().unwrap();
+				g.insert(s.id.clone(), s.status());
+			} else {
+				(self.config.on_status)(s.status());
+			}
+		}
+		for job in jobs {
+			if all || !work::running(&self.config.state_dir, &self.key, &job.id) {
+				self.go_on(job);
 			}
 		}
 	}
 
+	/// Go on with a stored job, if it may by itself.
+	fn go_on(&mut self, mut job: Job) {
+		if job.lost(&self.config.state_dir) && !job.dropped {
+			// The app had it open in an earlier run. The number of an open file is another now.
+			self.tell(&job, State::Failed(Reason::SourceLost));
+			job.dropped = true;
+			job.save(&self.config.state_dir);
+		}
+		if job.dropped || !job.paused {
+			self.enqueue(Start { job, sources: None });
+		}
+	}
+
+	/// Take everything that waits out of the queue. What is stored goes on later by itself.
+	/// `all`: also what the peer should forget.
+	fn unqueue_all(&mut self, why: Reason, all: bool) {
+		let (go, stay) = std::mem::take(&mut self.waiting)
+			.into_iter()
+			.partition(|s: &Start| all || !s.job.dropped);
+		self.waiting = stay;
+		for s in go {
+			if !s.job.dropped {
+				self.tell(&s.job, State::Paused(why));
+			}
+		}
+	}
+
+	/// Nobody answers there: nothing waits for that without a word.
+	fn go_away(&mut self) {
+		if !self.away {
+			tracing::info!("transfer: the other side does not answer");
+		}
+		self.away = true;
+		for p in &self.pipes {
+			if let Some(w) = &p.worker {
+				w.stop.stop(Reason::Disconnected);
+			}
+		}
+		if let Some((_, _, stop)) = &self.old_out {
+			stop.stop(Reason::Disconnected);
+		}
+		self.unqueue_all(Reason::Disconnected, true);
+	}
+
+	/// It answers again.
+	fn come_back(&mut self, now: Us) {
+		self.locked = None;
+		if std::mem::take(&mut self.away) {
+			// (The workers that were stopped need a moment.)
+			self.adopt_at = Some(now + 500_000);
+		}
+	}
+
+	/// How much of the relay's limit each transfer has used, for the next session.
+	fn note_shares(&mut self) {
+		if self.relay.limit() == 0 {
+			return;
+		}
+		for (id, (from, before)) in &self.shares {
+			let used = before + (self.copied - from);
+			let dir = &self.config.state_dir;
+			Job::update(dir, &self.key, id, |j| j.relayed = used);
+		}
+	}
+
 	fn tell(&self, job: &Job, state: State) {
-		tell(&self.config, &self.key, job, state);
+		let last = self.last.lock().unwrap().get(&job.id).cloned();
+		tell(&self.config, &self.key, last, job, state);
 	}
 
 	/// A stand-in for a transfer that has no job here.
@@ -554,6 +821,12 @@ impl Pump {
 				Err(mpsc::error::TryRecvError::Disconnected) => return Err(Gone),
 			}
 		}
+		match (self.locks.load(SeqCst), self.locked) {
+			(true, None) => (self.locked, self.next_hello) = (Some(now), now),
+			(false, Some(_)) => self.come_back(now),
+			_ => {}
+		}
+		self.answer_old(now).await;
 		let allowed = (self.config.allowed)();
 		if !allowed {
 			for p in &self.pipes {
@@ -584,6 +857,11 @@ impl Pump {
 		if allowed {
 			self.start_waiting(now);
 		}
+		if self.adopt_at.is_some_and(|t| t <= now) {
+			self.adopt_at = None;
+			self.take_stock(false).await;
+		}
+		self.waited(allowed, now);
 		self.hello(now).await;
 		self.timers(now).await;
 		let next = self.transmit(allowed).await;
@@ -593,6 +871,119 @@ impl Pump {
 			_ = tokio::time::sleep_until((self.t0 + Duration::from_micros(next)).into()) => {}
 		}
 		Ok(())
+	}
+
+	/// Nothing waits for ever: not for control, and not for a peer that is not there.
+	fn waited(&mut self, allowed: bool, now: Us) {
+		let waits = self.waiting.iter().any(|s| !s.job.dropped);
+		if allowed || !waits {
+			self.denied_since = None;
+		} else if now - *self.denied_since.get_or_insert(now) > DENIED_AFTER {
+			// (Stored as going on: the next session may allow it.)
+			self.unqueue_all(Reason::NoControl, false);
+		}
+		// Unknown: it has not answered. Old: only what it cannot take is still waiting.
+		if self.waiting.is_empty()
+			|| !allowed
+			|| self.peer() == Peer::New as u8
+			|| self.old_out.is_some()
+		{
+			self.waits_since = None;
+		} else if now - *self.waits_since.get_or_insert(now) > AWAY_AFTER {
+			if self.peer() == Peer::Old as u8 {
+				self.unqueue_all(Reason::PeerTooOld, false);
+			} else {
+				self.go_away();
+			}
+		}
+		let quiet = now.saturating_sub(self.last_frame);
+		let locked = self.locked.is_some_and(|t| now - t > OLD_AFTER);
+		// Something was sent that needs an answer from there, and there was none.
+		let unheard = |p: &Pipe| {
+			p.done_at.is_none() && !p.tx.idle() && now - p.since.max(self.last_frame) > AWAY_AFTER
+		};
+		if self.away || locked && quiet > OLD_AFTER || self.pipes.iter().any(unheard) {
+			self.go_away();
+		}
+		if self.relay.spent() {
+			for id in self.unqueue_ids() {
+				set_paused(
+					&self.config.state_dir,
+					&self.key,
+					&id,
+					Some(Reason::RelayLimit),
+				);
+			}
+			self.unqueue_all(Reason::RelayLimit, false);
+		}
+	}
+
+	fn unqueue_ids(&self) -> Vec<String> {
+		let real = self.waiting.iter().filter(|s| !s.job.dropped);
+		real.map(|s| s.job.id.clone()).collect()
+	}
+
+	/// An old peer shows a line in its file list; a file it sends has no answer of its own.
+	async fn answer_old(&mut self, now: Us) {
+		let Some((why, at)) = self.old_answer else {
+			return;
+		};
+		if at != 0 {
+			return;
+		}
+		self.old_answer = Some((why, now.max(1)));
+		let text = match why {
+			Reason::NoControl => NO_CONTROL,
+			why => why.text(),
+		};
+		let line = FsEntry {
+			name: text.into(),
+			dir: false,
+			size: 0,
+			sentinel: true,
+		};
+		let m = DataMsg::FsEntries {
+			path: String::new(),
+			entries: vec![line],
+		};
+		let _ = send_data_via(&self.sender, &m).await;
+	}
+
+	/// Stay below what the relay lets through in all, on both sides, whichever was told.
+	async fn watch_relay(&mut self, link: &crate::connection::Link, now: Us) {
+		let r = &mut self.relay;
+		(r.ours, r.sent, r.received) = (link.relay_total, link.relay_sent, link.relay_received);
+		r.on = link.relayed;
+		if r.on
+			&& r.limit() > 0
+			&& self.peer.load(SeqCst) == Peer::New as u8
+			&& now >= r.told + 1_000_000
+		{
+			r.told = now;
+			let f = Frame::Relay {
+				total: r.ours,
+				sent: r.sent,
+			};
+			let _ = self.sender.send(&f.encode()).await;
+		}
+		if !r.on || r.limit() == 0 {
+			return;
+		}
+		let (spent, share) = (r.spent(), r.share());
+		if spent {
+			if let Some((_, _, stop)) = &self.old_out {
+				stop.stop(Reason::RelayLimit);
+			}
+		}
+		for p in self.pipes.iter().filter(|p| p.done_at.is_none()) {
+			// One that goes on by itself after each break would go round the limit.
+			let used = self.shares.get(&p.transfer);
+			let used = used.map_or(0, |(from, before)| before + (self.copied - from));
+			if let Some(w) = p.worker.as_ref().filter(|_| spent || used >= share) {
+				tracing::info!(used = self.relay.used(), "transfer: enough for this relay");
+				w.stop.stop(Reason::RelayLimit);
+			}
+		}
 	}
 
 	/// The state of the link, a few times a second.
@@ -617,6 +1008,11 @@ impl Pump {
 		let cap = (link.relayed && self.cap > 0)
 			.then_some(self.cap as f64 * 125.0 * 0.92 - self.stream_rate * 1.05);
 		self.cc.set_cap(cap);
+		self.watch_relay(&link, now).await;
+		if now >= self.noted + 10_000_000 {
+			self.noted = now;
+			self.note_shares();
+		}
 		if self.pipes.iter().any(|p| p.done_at.is_none()) {
 			let (copy, loss) = self.cc.state();
 			tracing::trace!(
@@ -661,68 +1057,62 @@ impl Pump {
 		let dir = self.config.state_dir.clone();
 		match c {
 			Cmd::StreamSuffers(loss) => self.cc.stream_suffers(loss, now),
+			Cmd::Adopt => self.adopt_at = Some(now),
+			Cmd::TellOld(why) => {
+				let at = match self.old_answer {
+					// It has just been told that.
+					Some((w, at)) if w == why && at != 0 && now < at + TOLD_AGAIN => now,
+					_ => 0,
+				};
+				self.old_answer = Some((why, at));
+			}
 			Cmd::Start(s) => {
-				self.known.insert(
-					s.job.id.clone(),
-					Start {
-						job: s.job.clone(),
-						sources: s.sources.clone(),
-					},
-				);
+				self.known.insert(s.job.id.clone(), s.clone());
 				self.enqueue(s);
 			}
 			Cmd::Pause(id) => {
-				if !self.stop(&id, Reason::Paused) {
+				let stops = self.stop(&id, Reason::Paused)
+					|| work::stop(&dir, &self.key, &id, Reason::Paused);
+				if !stops {
 					if let Some(s) = self.unqueue(&id) {
 						self.tell(&s.job, State::Paused(Reason::Paused));
 					}
 				}
-				set_paused(&dir, &id, Some(Reason::Paused));
+				set_paused(&dir, &self.key, &id, Some(Reason::Paused));
 			}
 			Cmd::Resume(id) => {
-				if self.active(&id) {
+				if self.active(&id) || work::running(&dir, &self.key, &id) {
 					return;
 				}
-				set_paused(&dir, &id, None);
+				set_paused(&dir, &self.key, &id, None);
 				if self.asking.contains(&id) {
 					// Only the other side's user can say how.
 					return;
 				}
 				// It asks again if it still has to.
 				Asked::take(&self.key, &id);
-				if let Some(mut j) = Job::load(&dir, &id).filter(|j| !j.asked.is_empty()) {
+				// The user says "go": it may use what the relay allows once more.
+				self.shares.remove(&id);
+				let job = Job::update(&dir, &self.key, &id, |j| {
 					j.asked.clear();
-					j.save(&dir);
-				}
-				let known = self.known.get(&id).map(|s| Start {
-					job: s.job.clone(),
-					sources: s.sources.clone(),
+					j.relayed = 0;
 				});
-				let stored = || {
-					let job = Job::load(&dir, &id).filter(|j| j.peer == self.key && !j.dropped)?;
-					Some(Start {
-						sources: sources_of(&job),
-						job,
-					})
-				};
-				let name = || {
-					store::stored(&dir)
-						.into_iter()
-						.find(|s| s.id == id && s.peer == self.key)
-						.map(|s| s.name)
-				};
-				if let Some(s) = known.or_else(stored) {
+				let known = self.known.get(&id).cloned().map(|mut s| {
+					s.job.relayed = 0;
+					s
+				});
+				let stored = job
+					.filter(|j| !j.dropped)
+					.map(|job| Start { job, sources: None });
+				if let Some(s) = known.or(stored) {
 					self.enqueue(s);
-				} else if let Some(name) = name() {
+				} else if let Some(name) = store::started(&dir, &self.key, &id) {
 					// The other side sends it: ask it to.
 					let job = Job {
 						id,
 						..Job::new(self.key.clone(), name, nothing())
 					};
-					self.enqueue(Start {
-						job,
-						sources: Vec::new(),
-					});
+					self.enqueue(Start { job, sources: None });
 				} else if let Some((_, path)) = self.served.iter().find(|s| s.0 == id) {
 					// They asked for it and still have what came: send the rest.
 					let sources: Vec<_> = (self.config.resolve)(path).into_iter().collect();
@@ -738,7 +1128,10 @@ impl Pump {
 						begun: true,
 						..Job::new(self.key.clone(), name, what)
 					};
-					self.enqueue(Start { job, sources });
+					self.enqueue(Start {
+						job,
+						sources: Some(sources),
+					});
 				}
 			}
 			Cmd::Answer(id, existing) => {
@@ -748,26 +1141,21 @@ impl Pump {
 					return;
 				}
 				Asked::take(&self.key, &id);
-				let stored = Job::load(&dir, &id).filter(|j| j.peer == self.key && !j.dropped);
-				let sources = self.known.get(&id).map(|s| s.sources.clone());
-				let Some(mut job) = stored
-					.clone()
-					.or_else(|| self.known.get(&id).map(|s| s.job.clone()))
-				else {
+				self.shares.remove(&id);
+				let stored = store::answer_later(&dir, &self.key, &id, existing);
+				let known = self.known.get(&id).cloned();
+				let Some(mut job) = stored.or_else(|| known.as_ref().map(|s| s.job.clone())) else {
 					return;
 				};
-				(job.existing, job.paused, job.why) = (existing, false, None);
-				job.asked.clear();
-				if stored.is_some() {
-					job.save(&dir);
-				}
-				if let Some(k) = self.known.get_mut(&id) {
-					k.job = job.clone();
-				}
-				self.enqueue(Start {
-					sources: sources.unwrap_or_else(|| sources_of(&job)),
+				(job.existing, job.relayed) = (existing, 0);
+				let start = Start {
 					job,
-				});
+					sources: known.and_then(|s| s.sources),
+				};
+				if let Some(k) = self.known.get_mut(&id) {
+					*k = start.clone();
+				}
+				self.enqueue(start);
 			}
 			Cmd::Cancel(id) => {
 				self.known.remove(&id);
@@ -776,20 +1164,21 @@ impl Pump {
 					self.cancelled.insert(id);
 					return;
 				}
+				if work::stop(&dir, &self.key, &id, Reason::Cancelled) {
+					// It runs in another session with this peer, which does the rest.
+					return;
+				}
 				let asked = Asked::take(&self.key, &id).map(|a| self.job_of(&id, &a));
 				let asking = self.asking.remove(&id);
 				let queued = self.unqueue(&id).map(|s| s.job).or(asked);
-				let left = store::stored(&dir)
-					.into_iter()
-					.find(|s| s.id == id && s.peer == self.key);
+				let left = store::started(&dir, &self.key, &id);
 				let job = Job::load(&dir, &id)
 					.filter(|j| j.peer == self.key)
 					.or(queued)
 					.or_else(|| {
-						let s = left?;
 						Some(Job {
-							id: s.id,
-							..Job::new(s.peer, s.name, nothing())
+							id: id.clone(),
+							..Job::new(self.key.clone(), left?, nothing())
 						})
 					});
 				store::discard(&dir, &self.key, &id);
@@ -798,10 +1187,7 @@ impl Pump {
 					// The other side forgets it too.
 					job.dropped = true;
 					job.asked.clear();
-					self.enqueue(Start {
-						job,
-						sources: Vec::new(),
-					});
+					self.enqueue(Start { job, sources: None });
 				} else if asking {
 					// Cancelled here while the question was on its way: the app knows, the peer does
 					// not.
@@ -810,10 +1196,7 @@ impl Pump {
 						dropped: true,
 						..Job::new(self.key.clone(), String::new(), nothing())
 					};
-					self.enqueue(Start {
-						job,
-						sources: Vec::new(),
-					});
+					self.enqueue(Start { job, sources: None });
 				}
 			}
 		}
@@ -846,6 +1229,11 @@ impl Pump {
 
 	async fn frame(&mut self, f: Frame<'_>, allowed: bool) {
 		let now = self.now();
+		self.last_frame = now;
+		// (This one may have waited here while the other side already said that it is locked.)
+		if self.away && !self.locks.load(SeqCst) {
+			self.come_back(now);
+		}
 		if self.peer() != Peer::New as u8 {
 			self.peer.store(Peer::New as u8, SeqCst);
 			self.asked_since = None;
@@ -861,12 +1249,21 @@ impl Pump {
 					self.say_hello(false).await;
 				}
 			}
+			Frame::Relay { total, sent } => {
+				if total > 0 {
+					self.relay.theirs = total;
+				}
+				self.relay.peer_sent = self.relay.peer_sent.max(sent);
+			}
 			Frame::Data {
 				pipe,
 				seq,
 				ts,
 				data,
 			} => {
+				if self.relay.on {
+					self.copied += data.len() as u64;
+				}
 				let i = match self.pipes.iter().position(|p| p.id == pipe) {
 					Some(i) => i,
 					None => {
@@ -980,7 +1377,7 @@ impl Pump {
 	/// We asked for something and were refused before any worker ran.
 	fn refused(&mut self, id: &str, mut why: Reason) {
 		let dir = self.config.state_dir.clone();
-		if store::started(&dir, &self.key, id) {
+		if store::started(&dir, &self.key, id).is_some() {
 			if why == Reason::NotFound {
 				// It was there when this began: perhaps only a disk that is not plugged in.
 				why = Reason::Unreadable;
@@ -1041,6 +1438,9 @@ impl Pump {
 			i -= (old < i) as usize;
 		}
 		if !matches!(first, Control::Drop { .. }) {
+			if self.relay.spent() {
+				return self.close(i, Reason::RelayLimit.code(), now);
+			}
 			// The other side's user has answered; or it asks again.
 			self.asking.remove(&id);
 			if Asked::get(&self.key, &id).is_some_and(|a| !a.question.answer_here) {
@@ -1069,7 +1469,7 @@ impl Pump {
 					// what is there, as we said then.
 					let job = Job::load(&self.config.state_dir, &id);
 					if let Some(j) = job.filter(|j| j.peer == peer && !j.dropped) {
-						set_paused(&self.config.state_dir, &id, None);
+						set_paused(&self.config.state_dir, &self.key, &id, None);
 						if let What::Fetch { path, into, .. } = j.what {
 							if !path.is_empty() {
 								fetched.get_or_insert((into, j.existing, j.name));
@@ -1103,10 +1503,7 @@ impl Pump {
 				self.work(i, move |port| receiver::run(port, inc, config));
 			}
 			Control::Get { path, .. } => {
-				let known = self
-					.known
-					.get(&id)
-					.map(|s| (s.sources.clone(), s.job.clone()));
+				let known = self.known.get(&id).cloned();
 				if !path.is_empty() && !self.served.iter().any(|s| s.0 == id) {
 					if self.served.len() >= SERVED_MAX {
 						self.served.remove(0);
@@ -1117,33 +1514,27 @@ impl Pump {
 					// What we started ourselves goes on as we said; a fetch is the other side's choice.
 					let mut existing = Existing::NewCopy;
 					let mut to = String::new();
-					let (name, sources) = if path.is_empty() {
+					let (name, sources, job) = if path.is_empty() {
 						// Ours to send, paused: they want it to go on.
-						set_paused(&config.state_dir, &id, None);
+						set_paused(&config.state_dir, &peer, &id, None);
 						let job = Job::load(&config.state_dir, &id)
 							.filter(|j| j.peer == peer && !j.dropped);
-						let (known, job) = match known {
-							Some((s, j)) => (Some(s), job.or(Some(j))),
-							None => (None, job),
+						let (sources, known) =
+							known.map_or((None, None), |s| (s.sources, Some(s.job)));
+						let Some(job) = job.or(known) else {
+							return End::Stopped(Reason::NotFound);
 						};
-						if let Some(j) = &job {
-							existing = j.existing;
-							if let What::Send { dest, .. } = &j.what {
-								to.clone_from(dest);
-							}
+						existing = job.existing;
+						if let What::Send { dest, .. } = &job.what {
+							to.clone_from(dest);
 						}
-						match (known, job) {
-							(Some(s), j) => (j.map(|j| j.name), s),
-							(None, Some(j)) => (Some(j.name.clone()), sources_of(&j)),
-							(None, None) => (None, Vec::new()),
-						}
+						(job.name.clone(), sources, Some(job))
 					} else {
-						(None, (config.resolve)(&path).into_iter().collect())
+						let Some(source) = (config.resolve)(&path) else {
+							return End::Stopped(Reason::NotFound);
+						};
+						(sender::name_of(&source), Some(vec![source]), None)
 					};
-					if sources.is_empty() {
-						return End::Stopped(Reason::NotFound);
-					}
-					let name = name.unwrap_or_else(|| sender::name_of(&sources[0]));
 					sender::run(
 						port,
 						Outgoing {
@@ -1152,6 +1543,7 @@ impl Pump {
 							name,
 							dest: to,
 							sources,
+							job,
 							begun: path.is_empty(),
 							existing,
 						},
@@ -1163,15 +1555,17 @@ impl Pump {
 				let dir = &self.config.state_dir;
 				self.asking.remove(&id);
 				let left = Asked::take(&self.key, &id).or_else(|| {
-					let s = store::stored(dir).into_iter();
-					let s = s.filter(|s| s.peer == self.key).find(|s| s.id == id)?;
+					let job = Job::load(dir, &id).filter(|j| j.peer == self.key && !j.dropped);
+					let send = |j: &Job| matches!(j.what, What::Send { .. });
+					let outgoing = job.as_ref().is_some_and(send);
+					let started = || store::started(dir, &self.key, &id);
 					Some(Asked {
 						question: super::Question {
 							folders: Vec::new(),
 							answer_here: false,
 						},
-						name: s.name,
-						outgoing: s.outgoing,
+						name: job.map(|j| j.name).or_else(started)?,
+						outgoing,
 					})
 				});
 				if let Some(a) = left {
@@ -1227,6 +1621,7 @@ impl Pump {
 		self.pipes[i].fill(usize::MAX);
 		let id = self.pipes[i].transfer.clone();
 		let cancelled = self.cancelled.remove(&id);
+		self.note_shares();
 		match end {
 			End::Done => {
 				self.served.retain(|s| s.0 != id);
@@ -1236,6 +1631,7 @@ impl Pump {
 					Job::remove(dir, &id);
 				}
 				self.known.remove(&id);
+				self.shares.remove(&id);
 				// The side that got the last word closes.
 				self.pipes[i].done_at = Some(now);
 				if self.pipes[i].tx.idle() {
@@ -1257,9 +1653,10 @@ impl Pump {
 				let dir = &self.config.state_dir;
 				let job = Job::load(dir, &id).filter(|j| j.peer == self.key);
 				match (asked, job) {
-					(Some(a), Some(mut j)) => {
-						(j.paused, j.why, j.asked) = (true, None, a.question.folders);
-						j.save(dir);
+					(Some(a), Some(_)) => {
+						Job::update(dir, &self.key, &id, |j| {
+							(j.paused, j.why, j.asked) = (true, None, a.question.folders);
+						});
 					}
 					(None, None) if !self.known.contains_key(&id) => {
 						self.asking.insert(id.clone());
@@ -1284,7 +1681,7 @@ impl Pump {
 			self.known.remove(id);
 		} else if why != Reason::Disconnected {
 			// Something has to change first; the user continues it.
-			set_paused(dir, id, Some(why));
+			set_paused(dir, &self.key, id, Some(why));
 		}
 	}
 
@@ -1324,7 +1721,14 @@ impl Pump {
 	}
 
 	async fn hello(&mut self, now: Us) {
-		if self.peer() == Peer::New as u8 || now < self.next_hello {
+		if now < self.next_hello {
+			return;
+		}
+		if self.away || self.locked.is_some() {
+			self.next_hello = now + if self.away { 2_000_000 } else { 300_000 };
+			return self.say_hello(true).await;
+		}
+		if self.peer() == Peer::New as u8 {
 			return;
 		}
 		if self.peer() == Peer::Old as u8 && !self.waiting.is_empty() {
@@ -1352,7 +1756,9 @@ impl Pump {
 	}
 
 	fn start_waiting(&mut self, now: Us) {
-		if self.waiting.is_empty() || self.peer() == Peer::Unknown as u8 {
+		let idle = self.waiting.is_empty() || self.peer() == Peer::Unknown as u8;
+		// (`waited` takes them out.)
+		if idle || self.away || self.locked.is_some() || self.relay.spent() {
 			return;
 		}
 		if self.peer() == Peer::Old as u8 {
@@ -1362,12 +1768,18 @@ impl Pump {
 			.pipes
 			.iter()
 			.filter(|p| p.ours && p.done_at.is_none())
-			.count()
-			< self.config.parallel.max(1)
+			.count() < self.config.parallel.max(1)
 		{
 			let Some(mut s) = self.waiting.pop_front() else {
 				return;
 			};
+			// It may have been paused or given up through another session meanwhile.
+			let stored = Job::load(&self.config.state_dir, &s.job.id);
+			match stored.filter(|j| j.peer == self.key) {
+				Some(j) if j.dropped => s.job.dropped = true,
+				Some(j) if j.paused => continue,
+				_ => {}
+			}
 			let mut p = Pipe::new(rand::random(), true, now);
 			p.transfer = s.job.id.clone();
 			let id = s.job.id.clone();
@@ -1381,16 +1793,10 @@ impl Pump {
 			}
 			let begun = std::mem::replace(&mut s.job.begun, true);
 			// Also a sign of life: a copy may take longer than what is left alone is kept.
-			if Job::load(&self.config.state_dir, &id).is_some() {
-				s.job.save(&self.config.state_dir);
-			}
-			self.known.insert(
-				id.clone(),
-				Start {
-					job: s.job.clone(),
-					sources: s.sources.clone(),
-				},
-			);
+			Job::update(&self.config.state_dir, &self.key, &id, |j| j.begun = true);
+			self.known.insert(id.clone(), s.clone());
+			self.shares.insert(id.clone(), (self.copied, s.job.relayed));
+			let job = s.job.clone();
 			match s.job.what {
 				What::Fetch { path, into, .. } => {
 					p.into = (!path.is_empty()).then_some((into, s.job.existing, s.job.name));
@@ -1405,6 +1811,7 @@ impl Pump {
 						name: s.job.name,
 						dest,
 						sources: s.sources,
+						job: Some(job),
 						begun,
 						existing: s.job.existing,
 					};
@@ -1433,6 +1840,7 @@ impl Pump {
 			return;
 		}
 		let id = s.job.id.clone();
+		let job = s.job.clone();
 		match s.job.what {
 			What::Fetch { path, .. } if path.is_empty() => {}
 			What::Fetch { folder: true, .. } => {
@@ -1460,11 +1868,15 @@ impl Pump {
 				let _ = std::thread::Builder::new()
 					.name("xfer-old".into())
 					.spawn(move || {
+						let sources = match s.sources {
+							Some(s) => Ok(s),
+							None => store::sources(&job, &config),
+						};
 						legacy::send(
 							&id,
 							&peer,
-							&s.job.name,
-							s.sources,
+							&job.name,
+							sources,
 							config,
 							tx,
 							wake.clone(),
@@ -1584,6 +1996,9 @@ impl Pump {
 			let p = &mut self.pipes[i];
 			if let Some(f) = p.tx.next(p.id, now) {
 				self.cc.on_sent(f.len());
+				if self.relay.on {
+					self.copied += f.len() as u64;
+				}
 				// A failed send is a lost packet; a dead session shows in `look`.
 				let _ = self.sender.send(&f).await;
 			}
@@ -1633,21 +2048,60 @@ impl Pipe {
 	}
 }
 
-fn tell(config: &Config, key: &str, job: &Job, state: State) {
+/// `last`: what the app was told before.
+fn tell(config: &Config, key: &str, last: Option<Status>, job: &Job, state: State) {
 	let outgoing = matches!(job.what, What::Send { .. });
-	let mut r = Reporter::new(config.clone(), &job.id, key, outgoing, &job.name);
-	r.status.state = state;
-	r.tell();
+	let mut s = last.unwrap_or_else(|| {
+		let p = if outgoing {
+			Progress::load(&config.state_dir, &job.id)
+		} else {
+			Progress::default()
+		};
+		Status {
+			files: p.files,
+			bytes: p.bytes,
+			files_total: p.files_total,
+			bytes_total: p.bytes_total,
+			..Status::default()
+		}
+	});
+	(s.id, s.peer) = (job.id.clone(), key.into());
+	(s.name, s.outgoing) = (job.name.clone(), outgoing);
+	(s.state, s.question, s.bytes_per_s, s.confirmed) = (state, None, 0, true);
+	(config.on_status)(s);
 }
 
-/// The user answers or gives up a transfer when its session is over: the next one goes by it.
+/// The user says something about a transfer when its session is over: another one with this peer
+/// hears it, or the next goes by it.
 fn after_the_end(config: &Config, key: &str, c: Cmd) {
+	let about_one = matches!(
+		c,
+		Cmd::Start(_) | Cmd::Pause(_) | Cmd::Resume(_) | Cmd::Cancel(_) | Cmd::Answer(..)
+	);
+	if !about_one {
+		return;
+	}
+	let Err(c) = hand_over(config, key, c) else {
+		return;
+	};
 	let dir = &config.state_dir;
+	let gone = State::Paused(Reason::Disconnected);
 	let (job, state) = match c {
-		Cmd::Answer(id, existing) => (
-			store::answer_later(dir, key, &id, existing),
-			State::Paused(Reason::Disconnected),
-		),
+		Cmd::Start(s) => (Some(s.job), gone),
+		Cmd::Answer(id, existing) => (store::answer_later(dir, key, &id, existing), gone),
+		Cmd::Pause(id) => {
+			let why = Reason::Paused;
+			(set_paused(dir, key, &id, Some(why)), State::Paused(why))
+		}
+		Cmd::Resume(id) => {
+			let job = Job::update(dir, key, &id, |j| {
+				// (A question is still one.)
+				if j.asked.is_empty() {
+					(j.paused, j.why, j.relayed) = (false, None, 0);
+				}
+			});
+			(job.filter(|j| !j.paused), gone)
+		}
 		Cmd::Cancel(id) => {
 			let job = Job::load(dir, &id).filter(|j| j.peer == key && !j.dropped);
 			store::discard(dir, key, &id);
@@ -1655,24 +2109,10 @@ fn after_the_end(config: &Config, key: &str, c: Cmd) {
 		}
 		_ => return,
 	};
-	if let Some(job) = job {
+	if let Some(job) = job.filter(|j| !j.dropped) {
 		// Not on the app's thread: it may hold a lock that its callback takes.
 		let (config, key) = (config.clone(), key.to_string());
-		std::thread::spawn(move || tell(&config, &key, &job, state));
-	}
-}
-
-fn sources_of(job: &Job) -> Vec<Source> {
-	match &job.what {
-		What::Send { sources, .. } => sources
-			.iter()
-			.map(|(path, name)| Source {
-				path: path.clone(),
-				name: name.clone(),
-				filter: None,
-			})
-			.collect(),
-		What::Fetch { .. } => Vec::new(),
+		std::thread::spawn(move || tell(&config, &key, None, &job, state));
 	}
 }
 
@@ -1686,9 +2126,6 @@ fn nothing() -> What {
 }
 
 /// `why` it stands still; `None`: it goes on.
-fn set_paused(dir: &std::path::Path, id: &str, why: Option<Reason>) {
-	if let Some(mut j) = Job::load(dir, id).filter(|j| (j.paused, j.why) != (why.is_some(), why)) {
-		(j.paused, j.why) = (why.is_some(), why);
-		j.save(dir);
-	}
+fn set_paused(dir: &std::path::Path, key: &str, id: &str, why: Option<Reason>) -> Option<Job> {
+	Job::update(dir, key, id, |j| (j.paused, j.why) = (why.is_some(), why))
 }

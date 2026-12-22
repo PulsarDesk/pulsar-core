@@ -1,37 +1,54 @@
 //! What a transfer needs to go on after a dropped connection or a restart, in a private folder of
 //! the app.
 //!
-//! - `job-<id>.json`: something this device started (a send, or a fetch), kept until it is over.
+//! - `job-<id>.json`: something this device started (a send, or a fetch), kept until it is over;
+//!   `job-<id>.at`: how far a send was.
 //! - `in-<key>.log`: a journal of what an incoming transfer has saved. The key is a hash of the
 //!   sender's public key AND the transfer id, so an id another device learned opens nothing.
+//! - `left-<key>.json`: the folder of a partial file that could not be deleted, because its drive was
+//!   not there.
 //!
-//! The journal says what is on the disk. After a restart its end is not taken at face value: a
-//! machine that lost power may have the journal but not the data. See [`Record::load`].
+//! The journal says what was written, which is not what is on the disk: a power cut or a drive that
+//! is pulled out loses what was written last, and the app may never hear of it. So whenever a
+//! transfer goes on, the end of its partial file is read back, and so are small files that were not
+//! flushed. See [`Record::load`].
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::source::{Origin, Source};
 use super::wire::{Entry, BLOCK};
 use super::work::Asked;
-use super::{Existing, Question};
+use super::{Config, Existing, Question, Reason, State, Status, Target};
 
 /// Finished incoming transfers are remembered this long: the sender may not have heard.
 const ENDED_KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Systems write file data to the disk within this long by themselves.
-const FLUSHED_AFTER: u64 = 40;
+/// Systems write file data to the disk within about 40 s by themselves; slow drives lag behind.
+const FLUSHED_AFTER: u64 = 120;
+/// So many flushed blocks at the end of a partial file are read back too: drives lie about flushes.
+const TAIL: usize = 8;
 
 /// Tells this run of the app from an earlier one.
 static RUN: LazyLock<u64> = LazyLock::new(rand::random);
 
 pub fn hex(b: &[u8]) -> String {
 	b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<[u8; 32]> {
+	let mut out = [0; 32];
+	(s.len() == 64 && s.is_ascii()).then_some(())?;
+	for (i, b) in out.iter_mut().enumerate() {
+		*b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+	}
+	Some(out)
 }
 
 /// Ids are ours to make and the peer's to repeat: 32 hex digits, nothing else.
@@ -60,12 +77,51 @@ pub fn open_dir(dir: &Path) -> std::io::Result<()> {
 	Ok(())
 }
 
+/// Write a file so that it is the old one or the new one.
+fn replace(file: &Path, data: &[u8]) -> std::io::Result<()> {
+	let tmp = file.with_extension("tmp");
+	std::fs::write(&tmp, data)?;
+	std::fs::rename(&tmp, file)
+}
+
+/// A [`Source`] as a job keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+	/// Empty when it is not a path.
+	pub path: PathBuf,
+	/// The name over there.
+	pub name: Option<String>,
+	#[serde(default)]
+	pub key: Option<String>,
+	/// Only the app can make it again: the path alone would send what a filter hides, say.
+	#[serde(default)]
+	pub bound: bool,
+}
+
+impl Kept {
+	pub fn new(s: &Source) -> Self {
+		Self {
+			path: match &s.origin {
+				Origin::Path(p) => std::path::absolute(p).unwrap_or_else(|_| p.clone()),
+				Origin::Tree(_) => PathBuf::new(),
+			},
+			name: s.name.clone(),
+			key: s.key.clone(),
+			bound: s.bound(),
+		}
+	}
+
+	/// Nobody can make it again.
+	fn lost(&self) -> bool {
+		self.key.is_none() && (self.bound || is_descriptor(&self.path))
+	}
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum What {
-	/// (path, name over there).
 	Send {
-		sources: Vec<(PathBuf, Option<String>)>,
+		sources: Vec<Kept>,
 		dest: String,
 	},
 	Fetch {
@@ -87,7 +143,7 @@ pub struct Job {
 	pub paused: bool,
 	/// Why it stands still, when `paused`.
 	#[serde(default)]
-	pub why: Option<super::Reason>,
+	pub why: Option<Reason>,
 	/// Given up; the peer has not been told yet.
 	#[serde(default)]
 	pub dropped: bool,
@@ -100,7 +156,52 @@ pub struct Job {
 	/// It waits for an answer about these folders.
 	#[serde(default)]
 	pub asked: Vec<String>,
+	/// Bytes the relay has carried for it since the user last said "go".
+	#[serde(default)]
+	pub relayed: u64,
 	pub at: u64,
+}
+
+/// What this run of the app was given to send, for sessions to come: (state folder, id).
+type Live = HashMap<(PathBuf, String), Vec<Source>>;
+static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(Mutex::default);
+/// Changing a job is reading it and writing it.
+static JOBS: Mutex<()> = Mutex::new(());
+
+/// Remember what a job sends for as long as the app runs.
+pub fn keep(dir: &Path, id: &str, sources: Vec<Source>) {
+	// (The number of an open file may be another file by then.)
+	if !sources.iter().any(Source::descriptor) {
+		let mut g = LIVE.lock().unwrap();
+		g.insert((dir.into(), id.into()), sources);
+	}
+}
+
+fn live(dir: &Path, id: &str) -> Option<Vec<Source>> {
+	let key = (dir.to_path_buf(), id.to_string());
+	LIVE.lock().unwrap().get(&key).cloned()
+}
+
+/// What a job sends. Asks the app for what it only had in an earlier run.
+pub fn sources(job: &Job, config: &Config) -> Result<Vec<Source>, Reason> {
+	let What::Send { sources, .. } = &job.what else {
+		return Ok(Vec::new());
+	};
+	if let Some(s) = live(&config.state_dir, &job.id) {
+		return Ok(s);
+	}
+	let one = |k: &Kept| {
+		let mut s = match &k.key {
+			_ if !k.bound => Source::path(&k.path),
+			Some(key) => (config.restore)(key).ok_or(Reason::SourceLost)?,
+			None => return Err(Reason::SourceLost),
+		};
+		if let Some(n) = &k.name {
+			s.name = Some(n.clone());
+		}
+		Ok(s)
+	};
+	sources.iter().map(one).collect()
 }
 
 impl Job {
@@ -116,6 +217,7 @@ impl Job {
 			begun: false,
 			existing: Existing::default(),
 			asked: Vec::new(),
+			relayed: 0,
 			at: now(),
 		}
 	}
@@ -125,20 +227,34 @@ impl Job {
 	}
 
 	pub fn save(&self, dir: &Path) {
-		let file = Self::file(dir, &self.id);
-		let tmp = file.with_extension("tmp");
-		let write = || -> std::io::Result<()> {
+		let _one = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+		self.write(dir);
+	}
+
+	fn write(&self, dir: &Path) {
+		let write = || {
 			open_dir(dir)?;
-			std::fs::write(&tmp, serde_json::to_vec(self)?)?;
-			std::fs::rename(&tmp, &file)
+			replace(&Self::file(dir, &self.id), &serde_json::to_vec(self)?)
 		};
 		if let Err(e) = write() {
 			tracing::warn!(%e, "transfer: not saved, it will not survive a restart");
 		}
 	}
 
+	/// Change a stored job of this peer. `None`: there is none.
+	pub fn update(dir: &Path, peer: &str, id: &str, f: impl FnOnce(&mut Self)) -> Option<Self> {
+		let _one = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+		let mut job = Self::load(dir, id).filter(|j| j.peer == peer)?;
+		f(&mut job);
+		job.write(dir);
+		Some(job)
+	}
+
 	pub fn remove(dir: &Path, id: &str) {
+		let _one = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+		LIVE.lock().unwrap().remove(&(dir.into(), id.into()));
 		let _ = std::fs::remove_file(Self::file(dir, id));
+		let _ = std::fs::remove_file(Self::file(dir, id).with_extension("at"));
 	}
 
 	pub fn load(dir: &Path, id: &str) -> Option<Self> {
@@ -150,13 +266,58 @@ impl Job {
 		let mut v: Vec<Job> = names(dir)
 			.filter_map(|n| Self::load(dir, n.strip_prefix("job-")?.strip_suffix(".json")?))
 			.filter(|j| valid_id(&j.id) && peer.is_none_or(|p| p == j.peer))
-			.filter(|j| match &j.what {
-				What::Send { sources, .. } => !sources.iter().any(|s| is_descriptor(&s.0)),
-				What::Fetch { .. } => true,
-			})
 			.collect();
 		v.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
 		v
+	}
+
+	/// What it sends is gone with the run of the app that had it.
+	pub fn lost(&self, dir: &Path) -> bool {
+		match &self.what {
+			What::Send { sources, .. } => {
+				sources.iter().any(Kept::lost) && live(dir, &self.id).is_none()
+			}
+			What::Fetch { .. } => false,
+		}
+	}
+}
+
+/// How far a send was. (Of what comes in, the journal says it.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+	pub files: u64,
+	pub bytes: u64,
+	pub files_total: Option<u64>,
+	pub bytes_total: Option<u64>,
+}
+
+impl Progress {
+	fn file(dir: &Path, id: &str) -> PathBuf {
+		Job::file(dir, id).with_extension("at")
+	}
+
+	pub fn load(dir: &Path, id: &str) -> Self {
+		let read = || serde_json::from_slice(&std::fs::read(Self::file(dir, id)).ok()?).ok();
+		read().unwrap_or_default()
+	}
+
+	/// Only for a job that is stored. What went before counts: a copy that has just gone on has
+	/// not come past it yet.
+	pub fn save(dir: &Path, s: &Status) {
+		let _one = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+		if !Job::file(dir, &s.id).exists() {
+			return;
+		}
+		let old = Self::load(dir, &s.id);
+		let new = Self {
+			files: s.files.max(old.files),
+			bytes: s.bytes.max(old.bytes),
+			files_total: s.files_total.or(old.files_total),
+			bytes_total: s.bytes_total.or(old.bytes_total),
+		};
+		if new != old {
+			let _ = serde_json::to_vec(&new).map(|d| replace(&Self::file(dir, &s.id), &d));
+		}
 	}
 }
 
@@ -182,12 +343,16 @@ enum Line {
 	/// Folder: path as sent, path here.
 	#[serde(rename = "d")]
 	Dir(String, String),
-	/// File: hash of its path, hash of path + size + time, size, surely on the disk?
+	/// File: hash of its path, hash of path + size + time, size, surely on the disk? If not, and it
+	/// is known, its checksum.
 	#[serde(rename = "f")]
-	Saved(u64, u64, u64, bool),
+	Saved(u64, u64, u64, bool, String),
 	/// A file whose name here is not the one its path gives: hash of the path, path here.
 	#[serde(rename = "n")]
 	Named(u64, String),
+	/// A name at the top of the transfer, here.
+	#[serde(rename = "o")]
+	Top(String),
 	/// The partial file is this one now, empty.
 	#[serde(rename = "p")]
 	Part(u64),
@@ -197,6 +362,19 @@ enum Line {
 	/// The blocks so far are surely on the disk.
 	#[serde(rename = "s")]
 	Synced,
+	/// It was read back: only this much is there.
+	#[serde(rename = "c")]
+	Cut(u64),
+	/// What was saved since that time and is not surely on the disk has to be read back, however
+	/// often the transfer goes on before that is done.
+	#[serde(rename = "u")]
+	Doubt(u64),
+	/// Files and bytes there are in all.
+	#[serde(rename = "m")]
+	Totals(u64, u64),
+	/// It stopped, and why.
+	#[serde(rename = "w")]
+	Stop(Reason),
 	#[serde(rename = "end")]
 	End,
 }
@@ -206,8 +384,8 @@ pub struct Head {
 	pub peer: String,
 	pub id: String,
 	pub name: String,
-	/// The target folder.
-	pub root: PathBuf,
+	#[serde(flatten)]
+	pub target: Target,
 	/// These folders exist there and are updated (names as sent). Anything else gets a free name.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub update: Vec<String>,
@@ -236,18 +414,122 @@ pub struct Part {
 	pub tail: String,
 }
 
+/// A file this transfer has saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+	/// [`signature`]; 0: ours, but matching no offered file.
+	pub sig: u64,
+	pub size: u64,
+	/// What was written may be lost: it is there if this is its checksum.
+	pub doubt: Option<[u8; 32]>,
+}
+
+/// What a journal says.
+#[derive(Default)]
+struct Scan {
+	head: Option<Head>,
+	run: u64,
+	ended: bool,
+	dirs: HashMap<String, String>,
+	saved: HashMap<u64, Saved>,
+	named: HashMap<u64, String>,
+	top: Vec<String>,
+	/// Files not surely on the disk: when they were saved, their checksum, still to be read back?
+	loose: HashMap<u64, (u64, Option<[u8; 32]>, bool)>,
+	/// Of the partial file: signature, blocks (end, checksum), how many of them are flushed.
+	of: u64,
+	blocks: Vec<(u64, String)>,
+	synced: usize,
+	totals: Option<(u64, u64)>,
+	/// Since the app opened it last.
+	stop: Option<Reason>,
+	time: u64,
+}
+
+impl Scan {
+	fn read(log: &Path) -> Option<Self> {
+		let mut s = Self::default();
+		for line in BufReader::new(File::open(log).ok()?).split(b'\n') {
+			// The last line may be torn.
+			if let Some(line) = line.ok().and_then(|l| serde_json::from_slice(&l).ok()) {
+				s.line(line);
+			}
+		}
+		s.head.is_some().then_some(s)
+	}
+
+	fn line(&mut self, line: Line) {
+		match line {
+			Line::Head(h) => self.head = Some(h),
+			Line::Run(r) => (self.run, self.stop) = (r, None),
+			Line::Time(t) => self.time = t,
+			Line::Dir(sent, here) => {
+				self.ended = false;
+				self.dirs.insert(sent, here);
+			}
+			Line::Saved(path, sig, size, flushed, sum) => {
+				let new = Saved {
+					sig,
+					size,
+					doubt: None,
+				};
+				// (One that was read back is no new file.)
+				self.ended &= self.saved.insert(path, new) == Some(new);
+				if flushed {
+					self.loose.remove(&path);
+				} else {
+					self.loose.insert(path, (self.time, unhex(&sum), false));
+				}
+				if self.of == sig {
+					(self.of, self.synced) = (0, 0);
+					self.blocks.clear();
+				}
+			}
+			Line::Named(path, here) => {
+				self.named.insert(path, here);
+			}
+			Line::Top(here) => self.top.push(here),
+			Line::Part(sig) => {
+				(self.of, self.synced, self.ended) = (sig, 0, false);
+				self.blocks.clear();
+			}
+			Line::Block(to, sum) => self.blocks.push((to, sum)),
+			Line::Synced => self.synced = self.blocks.len(),
+			Line::Cut(to) => {
+				self.blocks.retain(|b| b.0 <= to);
+				self.synced = self.blocks.len();
+			}
+			Line::Doubt(since) => {
+				for l in self.loose.values_mut() {
+					l.2 |= l.0 >= since;
+				}
+			}
+			Line::Totals(files, bytes) => self.totals = Some((files, bytes)),
+			Line::Stop(why) => self.stop = Some(why),
+			Line::End => self.ended = true,
+		}
+	}
+
+	fn bytes(&self) -> u64 {
+		let saved = self.saved.values().map(|s| s.size);
+		let part = self.blocks.last().map_or(0, |b| b.0);
+		saved.fold(part, u64::saturating_add)
+	}
+}
+
 /// The journal of one incoming transfer, open for writing.
 pub struct Record {
 	pub head: Head,
 	pub dirs: HashMap<String, String>,
-	/// By path hash: signature (0: ours, but not to be trusted) and size.
-	pub saved: HashMap<u64, (u64, u64)>,
+	/// By path hash.
+	pub saved: HashMap<u64, Saved>,
 	pub named: HashMap<u64, String>,
+	/// The names at the top, here.
+	pub top: Vec<String>,
 	pub part: Part,
 	file: File,
 	path: PathBuf,
 	timed: u64,
-	ended: bool,
 }
 
 fn key(peer: &str, id: &str) -> String {
@@ -262,6 +544,10 @@ fn log_path(dir: &Path, key: &str) -> PathBuf {
 	dir.join(format!("in-{key}.log"))
 }
 
+fn left_path(dir: &Path, key: &str) -> PathBuf {
+	dir.join(format!("left-{key}.json"))
+}
+
 /// Where the partial file of a transfer is: next to what it becomes, on the same disk.
 fn part_path(root: &Path, key: &str) -> PathBuf {
 	root.join(format!(".pulsar-{key}.part"))
@@ -271,110 +557,98 @@ impl Record {
 	/// Start a journal.
 	pub fn create(dir: &Path, head: Head) -> std::io::Result<Self> {
 		open_dir(dir)?;
-		let path = log_path(dir, &key(&head.peer, &head.id));
+		let key = key(&head.peer, &head.id);
+		let path = log_path(dir, &key);
 		let file = File::options().append(true).create_new(true).open(&path)?;
+		// A partial file of this name is ours again.
+		let _ = std::fs::remove_file(left_path(dir, &key));
 		let mut r = Self {
 			head: head.clone(),
 			dirs: HashMap::new(),
 			saved: HashMap::new(),
 			named: HashMap::new(),
+			top: Vec::new(),
 			part: Part::default(),
 			file,
 			path,
 			timed: 0,
-			ended: false,
 		};
 		r.line(&Line::Head(head))?;
 		r.line(&Line::Run(*RUN))?;
 		Ok(r)
 	}
 
+	/// Where the unfinished or ended transfer `id` of `peer` goes, if there is one.
+	pub fn head(dir: &Path, peer: &str, id: &str) -> Option<Head> {
+		let head = head_of(&log_path(dir, &key(peer, id)))?.0;
+		(head.peer == peer && head.id == id).then_some(head)
+	}
+
 	/// The journal of `peer`'s transfer `id`, if there is one.
 	///
-	/// Written by an earlier run of the app, its last part is checked first: small files saved
-	/// shortly before it ended are forgotten (they are sent again), and the blocks of the partial
-	/// file that were not flushed are read back and compared.
+	/// Its end is not taken at face value. The last blocks of the partial file are read back and
+	/// compared, further back if they are bad, and it is cut where the good part ends. Small files
+	/// that were not flushed get a [doubt](Saved::doubt): those of the last two minutes, or all of
+	/// them when the app was restarted or the target failed.
 	pub fn load(dir: &Path, peer: &str, id: &str) -> Option<Self> {
 		let key = key(peer, id);
 		let path = log_path(dir, &key);
-		let mut head = None;
-		let (mut dirs, mut saved, mut named) = (HashMap::new(), HashMap::new(), HashMap::new());
-		let (mut run, mut time, mut ended) = (0, 0, false);
-		// Of the partial file: signature, blocks (end, checksum), how many of them are flushed.
-		let (mut of, mut blocks, mut synced) = (0, Vec::<(u64, String)>::new(), 0);
-		let mut recent: Vec<(u64, u64)> = Vec::new();
-		for line in BufReader::new(File::open(&path).ok()?).split(b'\n') {
-			// The last line may be torn.
-			let Some(line) = line.ok().and_then(|l| serde_json::from_slice(&l).ok()) else {
-				continue;
-			};
-			match line {
-				Line::Head(h) => head = Some(h),
-				Line::Run(r) => run = r,
-				Line::Time(t) => time = t,
-				Line::Dir(sent, here) => {
-					ended = false;
-					dirs.insert(sent, here);
-				}
-				Line::Saved(path, sig, size, flushed) => {
-					// (A doubt noted below is no new file.)
-					ended &= sig == 0;
-					saved.insert(path, (sig, size));
-					if !flushed {
-						recent.push((path, time));
-					}
-				}
-				Line::Named(path, here) => {
-					named.insert(path, here);
-				}
-				Line::Part(sig) => (of, blocks, synced, ended) = (sig, Vec::new(), 0, false),
-				Line::Block(to, sum) => blocks.push((to, sum)),
-				Line::Synced => synced = blocks.len(),
-				Line::End => ended = true,
-			}
-		}
-		let head: Head = head?;
+		let mut s = Scan::read(&path)?;
+		let head = s.head.take()?;
 		if head.peer != peer || head.id != id {
 			return None;
 		}
-		let mut doubted = Vec::new();
-		if run != *RUN {
-			for (path, at) in recent {
-				if at + FLUSHED_AFTER >= time {
-					// Still ours, so its next copy replaces it, but matching no offered file.
-					if let Some(s) = saved.get_mut(&path) {
-						s.0 = 0;
-						doubted.push((path, s.1));
-					}
+		let since = if s.run != *RUN || s.stop.is_none_or(Reason::target_failed) {
+			0
+		} else {
+			s.time.saturating_sub(FLUSHED_AFTER)
+		};
+		s.line(Line::Doubt(since));
+		for (path, (_, sum, doubt)) in &s.loose {
+			if let Some(f) = s.saved.get_mut(path).filter(|_| *doubt) {
+				match sum {
+					Some(_) => f.doubt = *sum,
+					// Still ours, so its next copy replaces it.
+					None => f.sig = 0,
 				}
 			}
-		} else {
-			// This run wrote them, so only their being there is in question.
-			synced = blocks.len();
 		}
-		let good = check_blocks(&part_path(&head.root, &key), &blocks, synced);
-		blocks.truncate(good);
-		let part = blocks
+		let good = check_blocks(&part_path(&head.target.folder, &key), &s.blocks, s.synced);
+		let lost = s.blocks.len() - good;
+		if lost > 0 {
+			tracing::warn!(
+				lost,
+				"transfer: blocks are not on the disk, they are sent again"
+			);
+		}
+		s.blocks.truncate(good);
+		let part = s
+			.blocks
 			.pop()
-			.map(|(upto, tail)| Part { of, upto, tail })
+			.map(|(upto, tail)| Part {
+				of: s.of,
+				upto,
+				tail,
+			})
 			.unwrap_or_default();
 		let file = File::options().append(true).open(&path).ok()?;
 		let mut r = Self {
 			head,
-			dirs,
-			saved,
-			named,
+			dirs: s.dirs,
+			saved: s.saved,
+			named: s.named,
+			top: s.top,
 			part,
 			file,
 			path,
 			timed: 0,
-			ended,
 		};
 		// The torn line, if any, ends here.
 		r.file.write_all(b"\n").ok()?;
-		// Noted, or the next run would trust them: the time in the journal goes on.
-		for (path, size) in doubted {
-			r.line(&Line::Saved(path, 0, size, true)).ok()?;
+		// Noted, or the next one would trust them: the time in the journal goes on.
+		r.line(&Line::Doubt(since)).ok()?;
+		if s.of != 0 {
+			r.line(&Line::Cut(r.part.upto)).ok()?;
 		}
 		r.line(&Line::Run(*RUN)).ok()?;
 		Some(r)
@@ -393,19 +667,43 @@ impl Record {
 		self.file.write_all(&out)
 	}
 
-	/// Was it complete, and nothing new came since?
-	pub fn ended(&self) -> bool {
-		self.ended
-	}
-
 	/// Bytes of this transfer that are on the disk already: saved files, and the partial one.
 	pub fn there(&self) -> u64 {
-		let saved = self.saved.values().map(|s| s.1);
+		let saved = self.saved.values().map(|s| s.size);
 		saved.fold(self.part.upto, u64::saturating_add)
 	}
 
+	/// Is a file that was saved here, and is in doubt, really what was written?
+	pub fn read_back(&mut self, e: &Entry, here: &Path) -> bool {
+		let path = path_hash(&e.path);
+		let Some(s) = self.saved.get(&path).copied() else {
+			return false;
+		};
+		let Some(sum) = s.doubt else {
+			return s.sig != 0;
+		};
+		let mut open = File::options();
+		// (Windows flushes only what may be written to.)
+		let file = open.read(true).write(true).open(here);
+		let Ok(mut f) = file.or_else(|_| File::open(here)) else {
+			return false;
+		};
+		let flushed = to_disk(&f);
+		let mut buf = Vec::new();
+		let read = (&mut f).take(BLOCK + 1).read_to_end(&mut buf);
+		if read.is_err() || <[u8; 32]>::from(Sha256::digest(&buf)) != sum {
+			return false;
+		}
+		self.saved.insert(path, Saved { doubt: None, ..s });
+		if flushed {
+			let _ = self.line(&Line::Saved(path, s.sig, s.size, true, String::new()));
+		}
+		true
+	}
+
 	pub fn part_file(&self) -> PathBuf {
-		part_path(&self.head.root, &key(&self.head.peer, &self.head.id))
+		let key = key(&self.head.peer, &self.head.id);
+		part_path(&self.head.target.folder, &key)
 	}
 
 	/// For a file too small to go on with: it must not cost a large one its partial file.
@@ -418,23 +716,41 @@ impl Record {
 		self.line(&Line::Dir(sent.into(), here.into()))
 	}
 
-	/// `flushed`: the file is surely on the disk.
+	/// `here` is at the top of the transfer.
+	pub fn add_top(&mut self, here: &str) -> std::io::Result<()> {
+		self.top.push(here.into());
+		self.line(&Line::Top(here.into()))
+	}
+
+	pub fn totals(&mut self, files: u64, bytes: u64) -> std::io::Result<()> {
+		self.line(&Line::Totals(files, bytes))
+	}
+
+	/// `flushed`: the file is surely on the disk. Else `sum` is its checksum, if known.
 	pub fn add_file(
 		&mut self,
 		e: &Entry,
 		renamed: Option<&str>,
 		flushed: bool,
+		sum: Option<&[u8; 32]>,
 	) -> std::io::Result<()> {
 		let (path, sig) = (path_hash(&e.path), signature(e));
 		if let Some(here) = renamed {
 			self.named.insert(path, here.into());
 			self.line(&Line::Named(path, here.into()))?;
 		}
-		self.saved.insert(path, (sig, e.size));
+		let size = e.size;
+		let saved = Saved {
+			sig,
+			size,
+			doubt: None,
+		};
+		self.saved.insert(path, saved);
 		if self.part.of == sig {
 			self.part = Part::default();
 		}
-		self.line(&Line::Saved(path, sig, e.size, flushed))
+		let sum = sum.filter(|_| !flushed).map_or(String::new(), |s| hex(s));
+		self.line(&Line::Saved(path, sig, size, flushed, sum))
 	}
 
 	pub fn start_part(&mut self, e: &Entry) -> std::io::Result<()> {
@@ -460,6 +776,11 @@ impl Record {
 		self.line(&Line::Synced)
 	}
 
+	/// It stands still.
+	pub fn stopped(&mut self, why: Reason) {
+		let _ = self.line(&Line::Stop(why));
+	}
+
 	pub fn end(&mut self) {
 		let _ = self.line(&Line::End);
 		let _ = std::fs::remove_file(self.part_file());
@@ -468,60 +789,74 @@ impl Record {
 
 	/// Forget it, the partial file included. What is complete stays.
 	pub fn discard(self) {
-		let _ = std::fs::remove_file(self.part_file());
-		let _ = std::fs::remove_file(self.small_file());
 		drop(self.file);
-		let _ = std::fs::remove_file(&self.path);
+		delete_log(&self.path);
 	}
 }
 
-/// How many of the blocks are good: the flushed ones, and those after them that read back right.
+/// Flush, and let go of what the system keeps in memory: what is read next comes from the disk.
+fn to_disk(f: &File) -> bool {
+	let flushed = f.sync_data().is_ok();
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: an open file; it is only advice.
+		unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+	}
+	flushed
+}
+
+/// How many of the blocks are good. The ones that are not flushed and the last [`TAIL`] flushed ones
+/// are read, and more as long as the first one read is bad.
 fn check_blocks(file: &Path, blocks: &[(u64, String)], synced: usize) -> usize {
-	let Ok(mut f) = File::open(file) else {
+	if blocks.is_empty() || !std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) {
+		return 0;
+	}
+	let mut open = File::options();
+	let opened = open.read(true).write(true).open(file);
+	let Ok(mut f) = opened.or_else(|_| File::open(file)) else {
 		return 0;
 	};
-	let len = f.metadata().map_or(0, |m| m.len());
-	let mut good = synced;
-	while good > 0 && blocks[good - 1].0 > len {
-		good -= 1;
-	}
-	if good < synced {
-		return good;
-	}
+	to_disk(&f);
 	let mut buf = Vec::new();
-	for (to, sum) in &blocks[synced..] {
+	let mut is_good = |i: usize| {
+		let (to, sum) = &blocks[i];
 		buf.clear();
 		let Some(from) = to.checked_sub(BLOCK) else {
-			break;
+			return false;
 		};
 		let read = f
 			.seek(SeekFrom::Start(from))
 			.and_then(|_| (&mut f).take(BLOCK).read_to_end(&mut buf));
-		if read.is_err() || hex(&Sha256::digest(&buf)) != *sum {
-			break;
+		read.is_ok() && buf.len() as u64 == BLOCK && hex(&Sha256::digest(&buf)) == *sum
+	};
+	let (mut from, mut upto) = (synced.min(blocks.len()).saturating_sub(TAIL), blocks.len());
+	loop {
+		let good = (from..upto).take_while(|i| is_good(*i)).count();
+		if good > 0 || from == 0 {
+			return from + good;
 		}
-		good += 1;
+		upto = from;
+		from = from.saturating_sub(2 * TAIL);
 	}
-	good
 }
 
+/// The head of a journal, and whether it ended.
 fn head_of(log: &Path) -> Option<(Head, bool)> {
-	let mut text = String::new();
 	let mut f = File::open(log).ok()?;
-	BufReader::new(&mut f).read_line(&mut text).ok()?;
-	// The time comes before the head.
 	let mut head = None;
-	f.seek(SeekFrom::Start(0)).ok()?;
-	for l in BufReader::new(&mut f).lines().take(3) {
-		if let Ok(Line::Head(h)) = serde_json::from_str(&l.ok()?) {
+	// The time comes before the head.
+	for l in BufReader::new(&mut f).split(b'\n').take(3) {
+		if let Ok(Line::Head(h)) = serde_json::from_slice(&l.ok()?) {
 			head = Some(h);
+			break;
 		}
 	}
 	let len = f.metadata().ok()?.len();
 	f.seek(SeekFrom::Start(len.saturating_sub(16))).ok()?;
-	let mut tail = String::new();
-	f.read_to_string(&mut tail).ok()?;
-	Some((head?, tail.ends_with("\"end\"\n")))
+	let mut tail = Vec::new();
+	f.read_to_end(&mut tail).ok()?;
+	Some((head?, tail.ends_with(b"\"end\"\n")))
 }
 
 fn logs(dir: &Path) -> Vec<PathBuf> {
@@ -532,7 +867,7 @@ fn logs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A transfer that is not over, for an app that wants to show them without a connection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Stored {
 	pub id: String,
 	/// The peer's public key (hex).
@@ -540,42 +875,159 @@ pub struct Stored {
 	/// This device sends.
 	pub outgoing: bool,
 	pub name: String,
-	/// It does not go on by itself, and why.
+	/// It does not go on by itself with the next connection.
 	pub paused: bool,
-	pub reason: Option<super::Reason>,
+	/// Why it stands still. [`Reason::Disconnected`]: it goes on with the next connection.
+	pub reason: Option<Reason>,
+	/// It waits for an answer, see [`answer`].
+	pub question: Option<Question>,
+	/// Copied so far.
+	pub files: u64,
+	pub bytes: u64,
+	/// `None`: the sender had not counted them all.
+	pub files_total: Option<u64>,
+	pub bytes_total: Option<u64>,
+	/// Incoming, once it has begun: the target, as [`Config::accept`] said.
+	pub target: Option<Target>,
+	/// Incoming: what is at the top of it, as in [`Status::saved`].
+	pub saved: Vec<PathBuf>,
 }
 
-/// The unfinished transfers kept in a [`Config::state_dir`](super::Config::state_dir).
-pub fn stored(state_dir: &Path) -> Vec<Stored> {
-	let mut out: Vec<Stored> = Job::all(state_dir, None)
-		.into_iter()
-		.filter(|j| !j.dropped)
-		.map(|j| Stored {
-			outgoing: matches!(j.what, What::Send { .. }),
+impl Stored {
+	/// As the engine reports it when a session starts.
+	pub fn status(&self) -> Status {
+		Status {
+			id: self.id.clone(),
+			peer: self.peer.clone(),
+			outgoing: self.outgoing,
+			name: self.name.clone(),
+			state: match self.question {
+				Some(_) => State::Waiting,
+				None => State::Paused(self.reason.unwrap_or(Reason::Disconnected)),
+			},
+			question: self.question.clone(),
+			files: self.files,
+			bytes: self.bytes,
+			files_total: self.files_total,
+			bytes_total: self.bytes_total,
+			folder: self.target.as_ref().map(|t| t.folder.clone()),
+			saved: self.saved.iter().take(super::SAVED_KEPT).cloned().collect(),
+			saved_count: self.saved.len() as u64,
+			confirmed: true,
+			..Status::default()
+		}
+	}
+
+	fn job(dir: &Path, j: Job) -> Self {
+		let outgoing = matches!(j.what, What::Send { .. });
+		let p = if outgoing {
+			Progress::load(dir, &j.id)
+		} else {
+			Progress::default()
+		};
+		Self {
+			outgoing,
+			paused: j.paused,
+			reason: Some(j.why.filter(|_| j.paused).unwrap_or(if j.paused {
+				Reason::Paused
+			} else {
+				Reason::Disconnected
+			})),
+			question: (!j.asked.is_empty()).then_some(Question {
+				folders: j.asked,
+				answer_here: true,
+			}),
+			files: p.files,
+			bytes: p.bytes,
+			files_total: p.files_total,
+			bytes_total: p.bytes_total,
+			target: None,
+			saved: Vec::new(),
 			id: j.id,
 			peer: j.peer,
 			name: j.name,
-			paused: j.paused,
-			reason: j.why.filter(|_| j.paused),
+		}
+	}
+
+	fn journal(s: Scan) -> Option<Self> {
+		let (files, bytes) = (s.saved.len() as u64, s.bytes());
+		let h = s.head?;
+		Some(Self {
+			id: h.id,
+			peer: h.peer,
+			name: h.name,
+			paused: s.stop.is_some_and(|w| w != Reason::Disconnected),
+			reason: Some(s.stop.unwrap_or(Reason::Disconnected)),
+			files,
+			bytes,
+			files_total: s.totals.map(|t| t.0),
+			bytes_total: s.totals.map(|t| t.1),
+			saved: s.top.iter().map(|t| h.target.folder.join(t)).collect(),
+			target: Some(h.target),
+			..Self::default()
 		})
+	}
+}
+
+/// The unfinished transfers kept in a [`Config::state_dir`](super::Config::state_dir), as far as
+/// they were. Reads a line per saved file, so not for every frame of a user interface.
+pub fn stored(state_dir: &Path) -> Vec<Stored> {
+	stored_for(state_dir, None)
+}
+
+pub fn stored_for(dir: &Path, peer: Option<&str>) -> Vec<Stored> {
+	let mut out: Vec<Stored> = Job::all(dir, peer)
+		.into_iter()
+		.filter(|j| !j.dropped && !j.lost(dir))
+		.map(|j| Stored::job(dir, j))
 		.collect();
-	for (h, ended) in logs(state_dir).iter().filter_map(|l| head_of(l)) {
-		if !ended && !out.iter().any(|s| s.id == h.id && s.peer == h.peer) {
-			out.push(Stored {
-				id: h.id,
-				peer: h.peer,
-				outgoing: false,
-				name: h.name,
-				paused: false,
-				reason: None,
-			});
+	for l in logs(dir) {
+		if !head_of(&l).is_some_and(|(h, ended)| !ended && peer.is_none_or(|p| p == h.peer)) {
+			continue;
+		}
+		let Some(j) = Scan::read(&l).and_then(Stored::journal) else {
+			continue;
+		};
+		match out.iter_mut().find(|s| s.id == j.id && s.peer == j.peer) {
+			// Something fetched: the job knows how it stands, the journal how far it is.
+			Some(s) if !s.outgoing => {
+				let (name, paused, reason) = (s.name.clone(), s.paused, s.reason);
+				let question = s.question.take();
+				*s = Stored {
+					name,
+					paused,
+					reason,
+					question,
+					..j
+				};
+			}
+			Some(_) => {}
+			None => out.push(j),
 		}
 	}
 	out
 }
 
+/// Its name, if `peer`'s incoming transfer `id` is unfinished here.
+pub fn started(dir: &Path, peer: &str, id: &str) -> Option<String> {
+	let (h, ended) = head_of(&log_path(dir, &key(peer, id)))?;
+	(!ended && h.peer == peer && h.id == id).then_some(h.name)
+}
+
+/// The target could not be used, before the journal was opened.
+pub fn note_stop(dir: &Path, peer: &str, id: &str, why: Reason) {
+	let log = log_path(dir, &key(peer, id));
+	let line = serde_json::to_string(&Line::Stop(why)).unwrap_or_default();
+	if started(dir, peer, id).is_some() {
+		let _ = File::options()
+			.append(true)
+			.open(log)
+			.and_then(|mut f| f.write_all(format!("\n{line}\n").as_bytes()));
+	}
+}
+
 /// What a transfer in a [`Config::state_dir`](super::Config::state_dir) waits to be told, for an app
-/// that wants to ask without a connection. (With one, see [`Status::question`](super::Status::question).)
+/// that wants to ask without a connection. (With one, see [`Status::question`].)
 pub fn question(state_dir: &Path, id: &str) -> Option<Question> {
 	let j = Job::load(state_dir, id).filter(|j| !j.dropped && !j.asked.is_empty())?;
 	Some(Question {
@@ -588,32 +1040,72 @@ pub fn question(state_dir: &Path, id: &str) -> Option<Question> {
 /// connected next. `false`: it does not wait for an answer. With a connection call
 /// [`Transfers::answer`](super::Transfers::answer).
 pub fn answer(state_dir: &Path, id: &str, existing: Existing) -> bool {
-	let Some(mut j) = Job::load(state_dir, id).filter(|j| !j.dropped && !j.asked.is_empty()) else {
+	let waits = |j: &Job| !j.dropped && !j.asked.is_empty();
+	let Some(peer) = Job::load(state_dir, id).filter(waits).map(|j| j.peer) else {
 		return false;
 	};
-	(j.existing, j.paused, j.why) = (existing, false, None);
-	j.asked.clear();
-	j.save(state_dir);
-	Asked::take(&j.peer, id);
-	true
+	Asked::take(&peer, id);
+	answer_later(state_dir, &peer, id, existing).is_some()
 }
 
 /// The same through a [`Transfers`](super::Transfers) whose session is over. Returns the transfer.
 pub fn answer_later(state_dir: &Path, peer: &str, id: &str, existing: Existing) -> Option<Job> {
-	let mut j = Job::load(state_dir, id).filter(|j| j.peer == peer && !j.dropped)?;
-	(j.existing, j.paused, j.why) = (existing, false, None);
-	j.asked.clear();
-	j.save(state_dir);
-	Some(j)
+	let j = Job::update(state_dir, peer, id, |j| {
+		if !j.dropped {
+			(j.existing, j.paused, j.why, j.relayed) = (existing, false, None, 0);
+			j.asked.clear();
+		}
+	});
+	j.filter(|j| !j.dropped)
 }
 
+/// A partial file on a drive that was not there when its transfer was given up.
+#[derive(Serialize, Deserialize)]
+struct Left {
+	folder: PathBuf,
+}
+
+/// Delete a journal and the partial files of its transfer.
 fn delete_log(log: &Path) {
-	if let Some((h, _)) = head_of(log) {
-		let part = part_path(&h.root, &key(&h.peer, &h.id));
+	let scan = Scan::read(log);
+	if let Some((h, of)) = scan.and_then(|s| Some((s.head?, s.of))) {
+		let key = key(&h.peer, &h.id);
+		let part = part_path(&h.target.folder, &key);
 		let _ = std::fs::remove_file(part.with_extension("tmp"));
-		let _ = std::fs::remove_file(part);
+		// It should be there; the folder may be, though its drive is not.
+		if std::fs::remove_file(part).is_err() && of != 0 {
+			let left = Left {
+				folder: h.target.folder,
+			};
+			let dir = log.parent().unwrap_or(Path::new(""));
+			let _ = serde_json::to_vec(&left).map(|d| std::fs::write(left_path(dir, &key), d));
+		}
 	}
 	let _ = std::fs::remove_file(log);
+}
+
+/// Delete the partial files whose drive is back.
+pub fn clean_left(dir: &Path) {
+	for n in names(dir) {
+		let key = n
+			.strip_prefix("left-")
+			.and_then(|n| n.strip_suffix(".json"));
+		let Some(key) = key else { continue };
+		let note = dir.join(&n);
+		let read = || serde_json::from_slice::<Left>(&std::fs::read(&note).ok()?).ok();
+		let done = match read() {
+			// (A transfer that began again uses the file.)
+			Some(l) if !log_path(dir, key).exists() => {
+				let part = part_path(&l.folder, key);
+				let _ = std::fs::remove_file(part.with_extension("tmp"));
+				std::fs::remove_file(part).is_ok()
+			}
+			_ => true,
+		};
+		if done {
+			let _ = std::fs::remove_file(note);
+		}
+	}
 }
 
 /// A path that names an open file of this process: later, or in the next run, that number is
@@ -622,19 +1114,19 @@ pub fn is_descriptor(p: &Path) -> bool {
 	p.starts_with("/proc") || p.starts_with("/dev/fd")
 }
 
-/// Is there an unfinished journal of `peer`'s transfer `id`?
-pub fn started(state_dir: &Path, peer: &str, id: &str) -> bool {
-	head_of(&log_path(state_dir, &key(peer, id))).is_some_and(|(_, ended)| !ended)
+/// Forget what an incoming transfer has saved, its partial file included.
+pub fn forget(dir: &Path, peer: &str, id: &str) {
+	delete_log(&log_path(dir, &key(peer, id)));
 }
 
 /// Give up an unfinished transfer without a connection. The files that are complete stay. The
 /// other side is told when it is connected next.
 pub fn discard(state_dir: &Path, peer: &str, id: &str) {
-	if let Some(mut j) = Job::load(state_dir, id).filter(|j| j.peer == peer) {
+	Job::update(state_dir, peer, id, |j| {
 		j.dropped = true;
 		j.asked.clear();
-		j.save(state_dir);
-	}
+	});
+	LIVE.lock().unwrap().remove(&(state_dir.into(), id.into()));
 	Asked::take(peer, id);
 	delete_log(&log_path(state_dir, &key(peer, id)));
 }
@@ -656,8 +1148,9 @@ pub fn forget_peer(state_dir: &Path, pubkey: &[u8; 32]) {
 	}
 }
 
-/// Drop what was not touched for `max_age` (partial files too). Call it when the app starts;
-/// two weeks are a good value.
+/// Drop what was not touched for `max_age` (partial files too), and partial files that could not be
+/// deleted earlier because their drive was out. Call it when the app starts; two weeks are a good
+/// value.
 pub fn sweep(state_dir: &Path, max_age: Duration) {
 	let old = |p: &Path, age: Duration| {
 		let t = std::fs::metadata(p).and_then(|m| m.modified());
@@ -665,20 +1158,26 @@ pub fn sweep(state_dir: &Path, max_age: Duration) {
 	};
 	for l in logs(state_dir) {
 		let ended = head_of(&l).is_none_or(|(_, ended)| ended);
-		if old(
-			&l,
-			if ended {
-				max_age.min(ENDED_KEPT)
-			} else {
-				max_age
-			},
-		) {
+		let age = if ended {
+			max_age.min(ENDED_KEPT)
+		} else {
+			max_age
+		};
+		if old(&l, age) {
 			delete_log(&l);
 		}
 	}
 	for j in Job::all(state_dir, None) {
 		if old(&Job::file(state_dir, &j.id), max_age) {
 			Job::remove(state_dir, &j.id);
+		}
+	}
+	clean_left(state_dir);
+	for n in names(state_dir).filter(|n| n.starts_with("left-")) {
+		// A drive that never comes back.
+		let note = state_dir.join(n);
+		if old(&note, max_age.max(Duration::from_secs(180 * 24 * 3600))) {
+			let _ = std::fs::remove_file(note);
 		}
 	}
 }
@@ -702,7 +1201,7 @@ mod tests {
 			peer: peer.into(),
 			id: new_id(),
 			name: "Game".into(),
-			root: root.into(),
+			target: root.to_path_buf().into(),
 			update: Vec::new(),
 		}
 	}
@@ -736,72 +1235,202 @@ mod tests {
 		assert_eq!(stored(&d).len(), 1);
 	}
 
+	/// A small file at the top, saved with its checksum but not flushed.
+	fn small(r: &mut Record, name: &str) -> (Entry, PathBuf) {
+		let (e, p) = (entry(name, 5), r.head.target.folder.join(name));
+		std::fs::write(&p, b"hello").unwrap();
+		r.add_file(&e, None, false, Some(&Sha256::digest(b"hello").into()))
+			.unwrap();
+		(e, p)
+	}
+
 	#[test]
-	fn the_same_run_trusts_everything_a_later_one_the_flushed_part() {
-		let d = test_dir("store-trust");
+	fn the_end_of_a_partial_file_is_read_back() {
+		let d = test_dir("store-tail");
 		let mut r = Record::create(&d, head(&d, "aa")).unwrap();
 		r.add_dir("a", "a (1)").unwrap();
-		r.add_file(&entry("a/small", 1), None, false).unwrap();
-		r.add_file(&entry("a/big", 9), Some("a (1)/big_"), true)
+		r.add_top("a (1)").unwrap();
+		r.add_file(&entry("a/big", 9), Some("a (1)/big_"), true, None)
 			.unwrap();
-		let data: Vec<u8> = (0..3 * BLOCK as usize).map(|i| (i / 977) as u8).collect();
+		r.totals(3, 77).unwrap();
+		const N: usize = 30;
+		let size = BLOCK as usize;
+		let data: Vec<u8> = (0..N * size).map(|i| (i / 977) as u8).collect();
 		std::fs::write(r.part_file(), &data).unwrap();
 		r.start_part(&entry("a/huge", 1 << 30)).unwrap();
-		for (i, b) in data.chunks(BLOCK as usize).enumerate() {
+		for (i, b) in data.chunks(size).enumerate() {
 			r.add_block((i as u64 + 1) * BLOCK, &Sha256::digest(b).into())
 				.unwrap();
-			if i == 0 {
+			if i == 26 {
 				r.synced().unwrap();
 			}
 		}
-		// A torn last line.
-		r.file.write_all(b"{\"f\":[1,2").unwrap();
-		let h = r.head.clone();
+		// A torn last line, not even text.
+		r.file.write_all(b"{\"f\":[1,\xc3").unwrap();
+		let (id, part) = (r.head.id.clone(), r.part_file());
 		drop(r);
+		let log = std::fs::read(log_path(&d, &key("aa", &id))).unwrap();
 
-		let r = Record::load(&d, "aa", &h.id).unwrap();
-		assert_eq!((r.saved.len(), r.part.upto), (2, 3 * BLOCK));
-		assert_eq!(r.dirs["a"], "a (1)");
-		assert_eq!(r.named[&path_hash("a/big")], "a (1)/big_");
-
-		// Power loss: the third block never reached the disk.
-		let part = r.part_file();
-		let h = restart(r);
-		let mut bad = data.clone();
-		bad[2 * BLOCK as usize + 5] ^= 1;
-		std::fs::write(&part, &bad).unwrap();
-		let r = Record::load(&d, "aa", &h.id).unwrap();
-		assert_eq!(r.part.upto, 2 * BLOCK);
+		let r = Record::load(&d, "aa", &id).unwrap();
+		assert_eq!((r.saved.len(), r.part.upto), (1, N as u64 * BLOCK));
 		assert_eq!(
-			r.part.tail,
-			hex(&Sha256::digest(&data[BLOCK as usize..2 * BLOCK as usize]))
+			(&r.dirs["a"][..], &r.top[..]),
+			("a (1)", &["a (1)".into()][..])
 		);
-		assert!(r.saved[&path_hash("a/big")].1 == 9 && r.saved[&path_hash("a/small")] == (0, 1));
-		assert_eq!(r.there(), 2 * BLOCK + 10);
-
-		// The doubt outlives a second restart, long after.
-		let log = r.path.clone();
-		let h = restart(r);
-		let mut f = File::options().append(true).open(&log).unwrap();
-		writeln!(f, "{{\"t\":{}}}", now() + 1000).unwrap();
-		drop(f);
-		let r = Record::load(&d, "aa", &h.id).unwrap();
-		assert_eq!(r.saved[&path_hash("a/small")].0, 0);
-
-		// The partial file is gone, also while the app runs.
-		std::fs::remove_file(&part).unwrap();
+		assert_eq!(r.named[&path_hash("a/big")], "a (1)/big_");
 		drop(r);
-		let r = Record::load(&d, "aa", &h.id).unwrap();
-		assert_eq!(r.part, Part::default());
+		let s = &stored(&d)[0];
+		assert_eq!((s.files, s.bytes), (1, N as u64 * BLOCK + 9));
+		assert_eq!((s.files_total, s.bytes_total), (Some(3), Some(77)));
+		assert_eq!((&s.saved, s.paused), (&vec![d.join("a (1)")], false));
+
+		// Bytes are bad from here on. What is flushed is not always there: some drives lie.
+		for bad in [29, 27, 24, 12, 1, 0] {
+			std::fs::write(log_path(&d, &key("aa", &id)), &log).unwrap();
+			let mut lost = data.clone();
+			lost[bad * size + 5..].fill(0);
+			std::fs::write(&part, &lost).unwrap();
+			let r = Record::load(&d, "aa", &id).unwrap();
+			assert_eq!(r.part.upto, bad as u64 * BLOCK);
+			let tail = bad
+				.checked_sub(1)
+				.map(|i| hex(&Sha256::digest(&data[i * size..bad * size])));
+			assert_eq!(r.part.tail, tail.unwrap_or_default());
+			// And again, by what the first look wrote down.
+			drop(r);
+			let again = Record::load(&d, "aa", &id).unwrap();
+			assert_eq!(again.part.upto, bad as u64 * BLOCK);
+		}
+		// It is shorter, or gone.
+		std::fs::write(log_path(&d, &key("aa", &id)), &log).unwrap();
+		std::fs::write(&part, &data[..3 * size + 9]).unwrap();
+		assert_eq!(Record::load(&d, "aa", &id).unwrap().part.upto, 3 * BLOCK);
+		std::fs::remove_file(&part).unwrap();
+		assert_eq!(Record::load(&d, "aa", &id).unwrap().part, Part::default());
+	}
+
+	#[test]
+	fn small_files_are_in_doubt_when_their_drive_may_have_lost_them() {
+		let doubts = |d: &Path, id: &str, e: &Entry| {
+			let r = Record::load(d, "aa", id).unwrap();
+			r.saved[&path_hash(&e.path)].doubt.is_some()
+		};
+		let old = |log: &Path| {
+			let text = std::fs::read_to_string(log).unwrap();
+			let t = now();
+			// Everything so far was hours ago.
+			let text = (t - 5..=t).fold(text, |s, t| {
+				s.replace(
+					&format!("{{\"t\":{t}}}"),
+					&format!("{{\"t\":{}}}", t - 9999),
+				)
+			});
+			std::fs::write(log, format!("{text}{{\"t\":{t}}}\n")).unwrap();
+		};
+		for (n, stop, long_ago, doubt) in [
+			(0, Some(Reason::Paused), true, false),
+			(1, Some(Reason::Paused), false, true),
+			(2, Some(Reason::NoDrive), true, true),
+			(3, Some(Reason::DiskError), true, true),
+			// The app or the machine died.
+			(4, None, true, true),
+		] {
+			let d = test_dir(&format!("store-doubt{n}"));
+			let mut r = Record::create(&d, head(&d, "aa")).unwrap();
+			let (e, p) = small(&mut r, "a");
+			if let Some(why) = stop {
+				r.stopped(why);
+			}
+			let (id, log) = (r.head.id.clone(), r.path.clone());
+			drop(r);
+			if long_ago {
+				old(&log);
+				if let Some(why) = stop {
+					note_stop(&d, "aa", &id, why);
+				}
+			}
+			assert_eq!(doubts(&d, &id, &e), doubt, "{n}");
+			if doubt {
+				// Until it was looked at.
+				assert!(doubts(&d, &id, &e));
+				let mut r = Record::load(&d, "aa", &id).unwrap();
+				assert!(r.read_back(&e, &p));
+				drop(r);
+				assert!(!doubts(&d, &id, &e));
+			}
+		}
+		let d = test_dir("store-doubt-lost");
+		let mut r = Record::create(&d, head(&d, "aa")).unwrap();
+		let (e, p) = small(&mut r, "a");
+		let (_, gone) = small(&mut r, "b");
+		// Without a checksum there is nothing to compare: it is sent again.
+		r.add_file(&entry("c", 5), None, false, None).unwrap();
 		let h = restart(r);
-		assert_eq!(Record::load(&d, "aa", &h.id).unwrap().part, Part::default());
+		std::fs::write(&p, [0; 5]).unwrap();
+		std::fs::remove_file(&gone).unwrap();
+		let mut r = Record::load(&d, "aa", &h.id).unwrap();
+		assert!(!r.read_back(&e, &p) && !r.read_back(&entry("b", 5), &gone));
+		assert_eq!(r.saved[&path_hash("c")].sig, 0);
+	}
+
+	#[test]
+	fn a_partial_file_on_an_absent_drive_is_deleted_when_it_is_back() {
+		let d = test_dir("store-left");
+		let drive = d.join("drive");
+		std::fs::create_dir(&drive).unwrap();
+		let mut r = Record::create(&d, head(&drive, "aa")).unwrap();
+		std::fs::write(r.part_file(), b"x").unwrap();
+		r.start_part(&entry("a", 1 << 30)).unwrap();
+		let id = r.head.id.clone();
+		drop(r);
+		std::fs::rename(&drive, d.join("out")).unwrap();
+		discard(&d, "aa", &id);
+		assert!(stored(&d).is_empty());
+		clean_left(&d);
+		std::fs::rename(d.join("out"), &drive).unwrap();
+		sweep(&d, Duration::from_secs(3600));
+		assert_eq!(std::fs::read_dir(&drive).unwrap().count(), 0);
+		assert!(!names(&d).any(|n| n.starts_with("left-")));
+	}
+
+	#[test]
+	fn jobs_whose_source_is_gone_are_lost() {
+		let d = test_dir("store-lost");
+		let config = Config::new(d.clone());
+		let send = |s: &Source| {
+			let what = What::Send {
+				sources: vec![Kept::new(s)],
+				dest: String::new(),
+			};
+			let j = Job::new("aa".into(), "x".into(), what);
+			j.save(&d);
+			j
+		};
+		let filtered = Source::path("/x").filter(|_| true);
+		let (plain, bound) = (send(&Source::path("/x")), send(&filtered));
+		let keyed = send(&filtered.clone().key("k"));
+		assert_eq!(store_paths(&plain, &config), Ok(1));
+		assert_eq!(store_paths(&bound, &config), Err(Reason::SourceLost));
+		assert_eq!(store_paths(&keyed, &config), Err(Reason::SourceLost));
+		assert!(bound.lost(&d) && !plain.lost(&d) && !keyed.lost(&d));
+		// As long as this run of the app lasts it is known.
+		keep(&d, &bound.id, vec![filtered.clone()]);
+		assert_eq!(store_paths(&bound, &config), Ok(1));
+		assert!(!bound.lost(&d));
+		let mut config = config;
+		config.restore = std::sync::Arc::new(move |k| (k == "k").then(|| filtered.clone()));
+		assert_eq!(store_paths(&keyed, &config), Ok(1));
+	}
+
+	fn store_paths(j: &Job, c: &Config) -> Result<usize, Reason> {
+		sources(j, c).map(|s| s.len())
 	}
 
 	#[test]
 	fn jobs_and_leftovers() {
 		let d = test_dir("store-jobs");
 		let what = What::Send {
-			sources: vec![("/x".into(), None)],
+			sources: vec![Kept::new(&Source::path("/x"))],
 			dest: String::new(),
 		};
 		let j = Job::new("aa".into(), "x".into(), what);

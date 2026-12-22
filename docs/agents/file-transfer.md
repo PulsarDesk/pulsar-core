@@ -3,8 +3,9 @@
 Part of the pulsar-core agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
 Code: `crates/pulsar-core/src/transfer.rs` and `transfer/`. Tests: unit tests next to the code,
-`transfer/update_tests.rs` (sender against receiver, without a network), `tests/session_e2e/`
-`s6_files.rs` and `s7_update.rs` over an impaired network.
+`transfer/update_tests.rs`, `resume_tests.rs` and `windows_tests.rs` (sender against receiver,
+without a network), `tests/session_e2e/` `s6_files.rs`, `s7_update.rs` and `s8_transfer.rs` over an
+impaired network.
 
 Goal: copying a game folder (100 GB, tens of thousands of files) to a PC or a PS5 over Wi-Fi
 works. Lost pieces are sent again, a dropped connection or a restarted app goes on where it
@@ -18,6 +19,7 @@ stopped, and a running stream does not notice.
 | `pipe.rs` | one reliable ordered byte stream each way per transfer: segments, acknowledgements, loss detection, receive window. Pure |
 | `cc.rs` | how fast the session's copies may send, below the stream. Pure |
 | `wire.rs` | datagram frames, and the records inside a pipe |
+| `source.rs` | what is sent: a path, or a `Tree` the app lists and reads |
 | `sender.rs`, `receiver.rs` | read and write files, each transfer on its own thread, connected by bounded queues |
 | `paths.rs` | what a received path may be and what it is called here |
 | `existing.rs` | what is in a folder that is updated: the same file or not, its real name, may it be replaced |
@@ -25,8 +27,8 @@ stopped, and a running stream does not notice.
 | `legacy.rs` | peers from before this protocol |
 
 The app chooses files and target folders, decides who may, and shows `Status`. On a host,
-`serve_with` feeds the engine through `DataHandlers::transfers`; a client calls `on_payload` and
-`on_legacy` from its read loop.
+`serve_with` feeds the engine through `DataHandlers::transfers`; a client calls `on_payload` with
+**every** payload (it also looks for `NeedPassword`) and `on_legacy` from its read loop.
 
 ## Wire
 
@@ -41,6 +43,7 @@ parity packet, so nothing is fragmented on a 1280-byte MTU. Numbers are big-endi
 | 3 `Probe` | pipe u32: answer with an `Ack` |
 | 4 `Reset` | pipe u32, code u8 (0 = complete, else a `Reason`); repeated until `ResetAck` |
 | 5 `ResetAck` | pipe u32 |
+| 6 `Relay` | total u64 (the relay's data limit as this side was told, 0 = not), sent u64 (bytes to the relay); every second while relayed |
 
 Unknown kinds are ignored. Inside a pipe there are records (length, kind, body): JSON `Control`,
 file data of up to 64 KiB, and a SHA-256 after each 4 MiB block and at the end of each file.
@@ -88,7 +91,10 @@ Nothing is announced in capabilities, because a client has no way to announce an
   reported as `Incomplete` and the partial file is deleted. An old host's refusal (an empty file of
   one chunk) is `NotFound`.
 - A file from an old peer that has no control ends as `Failed(NoControl)`, one report per file. The
-  peer hears nothing from the engine, so the app may tell it.
+  peer gets one line for its file list (`FsEntries`, marked `sentinel`, as the desktop's host always
+  answered), at most every 2 s: a file refused for any reason is said like that. The text for "no
+  control" is the one the desktop knows and translates; keep it.
+- A peer that only ever sends the old way counts as old, too.
 - An old client's `FsList` / `FsGet` still reach `DataHandlers::on_fs`; the app keeps answering
   them the old way.
 
@@ -113,11 +119,36 @@ Nothing is announced in capabilities, because a client has no way to announce an
 - The crypto replay window is 8192 packets instead of 1024: at a copy's packet rate a video packet
   that is 30 ms late would have been refused as too old.
 
+## The relay's data limit
+
+A relay can drop everything of a session, the picture too, after a number of bytes (the official
+one: 20 GB). It says so behind `PeerFound` and `Incoming` (`SessionExt` in pulsar-proto: 8 bytes,
+which older clients ignore; `connection/handlers.rs` reads them by hand, so this crate builds with
+either version of pulsar-proto). An older relay says nothing, and copies run as before.
+
+- Counted is what the relay counts: whole `RelayData` payloads, media and probes included, of both
+  directions (`SessionStamps::relay_sent` / `relay_received`). Each side adds its own count to what
+  the other says it sent (frame 6), as lost packets count too.
+- At three quarters every copy stops with `RelayLimit`, on both sides, whichever was told. The rest is
+  the stream's. Nothing starts in that session any more.
+- It never goes on by itself. `Job::relayed` adds up what a copy used in earlier sessions since the
+  user last started or continued it, so dropped connections do not get round the limit. `resume` in
+  a new session is the user's word.
+- A direct session has no such limit, and one that becomes direct may go on.
+
+## Nothing waits for ever
+
+- **No control:** what waits to be sent shows `Paused(NoControl)` after 5 s. It is not marked as
+  paused, so the next session tries it again.
+- **The host asks for the password again** (or refuses) and its engine says nothing for 4 s:
+  `Paused(Disconnected)`. It is asked every 2 s, and stored copies go on once it answers.
+- **Something needs an answer and the peer's engine is silent for 30 s:** the same.
+
 ## Integrity
 
 Every datagram is authenticated by the session. On top, SHA-256 per 4 MiB is computed while
 reading and compared before writing goes on, which finds memory and logic errors. Nothing is hashed
-up front, and nothing is read twice except the block before a resume point. A mismatch pauses the
+up front, and nothing is read twice except the end of what is there when a copy goes on. A mismatch pauses the
 transfer with `Corrupt`; the block is sent again on resume.
 
 A file that changes while it is read (size or time) is sent again, three times in all, and then
@@ -133,28 +164,64 @@ In `Config::state_dir` (created for this user only; one folder per role, as a pe
 and client of this device):
 
 - `job-<id>.json`: something this device started, until it is over.
+- `job-<id>.at`: how far a send is, for a list without a connection.
 - `in-<key>.log`: one JSON line per saved file and per checked block.
+- `left-<key>.json`: a partial file whose drive was out when its copy was given up. It is deleted when
+  the drive is back (`sweep`, or the next session).
 
 The next session with the peer starts what is left by itself, except what a user paused or what
 needs something first (`NoSpace`, `NoControl`, ...): `resume` continues those, and
 `Stored::reason` says which it is. A source that is gone for now (an unplugged disk, a share that is
 offline) pauses with `Unreadable`, also in the middle of a copy; it is never taken for an empty
-folder. Links into `/proc` and `/dev/fd` (a file handle) are not stored, as they mean something else
-later. A transfer that is complete needs `accept` again before more comes in under its id, an
-update as well. The sender walks the tree again, and the receiver skips what it has.
+folder. The sender walks the tree again, and the receiver skips what it has.
 
-After a restart the end of the journal is not trusted, because a power cut can keep the journal
-and lose the data. Partial files are flushed every 64 MiB and files from 4 MiB when complete.
-Blocks after the last flush are read back and compared; small files of the last 40 s are sent
-again and replace themselves. The doubt is noted in the journal, so a second restart does not
-forget it. The space check counts only what is still missing.
+**What the start tells.** With each session the app hears of everything unfinished with that peer:
+`Waiting` for what goes on, `Paused(why)` for what does not, with sizes and progress. `stored` gives
+the same without a connection.
+
+**The target is asked for each time.** `accept` is called whenever a transfer begins or goes on, with
+the `Target` it answered last (`Offer::target`, and `going_on`). The `note` in it is the app's: the drive the
+folder is on, say. An error with a reason that can change (`NoDrive`, `NoFolder`, `ReadOnly`,
+`NoSpace`) pauses the copy and reaches the other side. Another folder than before starts it anew there;
+what is complete at the old place stays. A folder that is gone is never made again while going on
+(`NoFolder`): it was most likely a drive's.
+
+**The end of the journal is never trusted**, whether the app was restarted or not: a drive that is
+pulled out, or a power cut, loses what was written last and may leave zeros in its place. Partial
+files are flushed every 64 MiB and files from 4 MiB when complete. When a copy goes on:
+
+- the blocks after the last flush and the 8 before it are read back from the disk; if the first of
+  these is bad, more before it. The partial file is cut where the good part ends.
+- small files that were not flushed are read back and compared with their checksum when they are offered
+  again: those of the last 120 s, and all of them when the app was restarted, or the copy had
+  stopped because of the target. What differs is sent again and replaces itself.
+- The doubt is in the journal until a file was looked at, so a second break does not forget it.
+
+What stays unseen: in one run of the app, a small file saved over two minutes before a copy
+paused for another reason than the target, on a drive that had not written it by then. An app that
+sees a drive go should make `before_write` or `accept` say so (`NoDrive`): then all are looked at.
+And a drive that loses files after the copy was `Done`.
+
+The space check counts only what is still missing.
+
+**Which sources last.** A path is stored. A `Tree` (documents picked on Android) or a `filter` is known as
+long as the app runs, so it goes on after a dropped connection. For a restart it needs a `key`, and
+`Config::restore` makes it again from that. Without a key it ends as `Failed(SourceLost)` at the next
+start; with a key the app does not know (yet), it is paused with `SourceLost`. Links into `/proc` and
+`/dev/fd` (a file handle) mean another file later: they are not stored without a key, and never used
+again from the stored path. A tree item without a time is sent from its beginning each time.
+
+**Two windows on one host.** The engines of one process know each other by state folder and peer. A new
+session takes over what runs, as the old one may be dead already. When a session ends, what it
+left goes on in another one with the same peer at once. `pause`, `resume`, `cancel` and `answer` work
+from any of them.
 
 The receiver offers `from` and the checksum of the block before it. The sender compares that with
 its file and starts at 0 when it differs, so a source that changed is never glued to old data.
 
 `sweep` deletes what is older than the app wants (two weeks is a good value), `forget_peer` belongs
 to removing a pairing, `stored` and `discard` serve a list without a connection. A `Source` with a
-filter is not stored: a lost filter could send what it hid.
+filter is never sent without it: a lost filter could send what it hid.
 
 ## Paths
 
@@ -196,12 +263,11 @@ clock. The receiver asks `accept` for the target and looks whether one of these 
 a real folder that may be updated. If so and the answer is `ask`, nothing is created, not even a
 journal: a sender gets `Exists {folders}`, for a fetch the receiver is the one to ask. The pipe ends
 with reset code 250, so a waiting transfer holds no place, thread or partial file. Both sides show
-`State::Waiting` with `Status::question()`; `answer_here` says who is asked. The starter's job keeps
+`State::Waiting` with `Status::question`; `answer_here` says who is asked. The starter's job keeps
 it, over a new session and a restart of the app; the free functions `question` and `answer` work
 without a connection. No answer means nothing happens. `resume` asks again, `cancel` on either side
 ends it. An answer or `cancel` given through a `Transfers` whose session is over is stored for the next one.
-At most 64 transfers of a peer wait for its user at once; more get `Busy`. The question is a method and not a field or a new `State` / `Reason`, because the apps build
-`Status` themselves and match those enums completely.
+At most 64 transfers of a peer wait for its user at once; more get `Busy`.
 
 **Who may.** A guest updates folders of the host only when the host's app sets `Config::overwrite`;
 it is asked with the real path of every folder and file before that is compared, created or replaced
@@ -284,13 +350,18 @@ harness that is not in the repo.
 both directions on both sides with `NoControl`; they do not go on by themselves. On a host it must
 combine "this guest has control" with "still paired and connected". `forget_peer` ends what still
 runs before it deletes the state. `accept` decides whether and
-where an offer goes, and must check `Offer::dest` against the folders the guest may write to.
+where an offer goes (also for a fetch, where `Offer::target` is what the user picked; `target_or`
+helps), and must check `Offer::dest` against the folders the guest may write to.
 `resolve` does the same for reading; hidden parts of a tree are a `Source::filter`. By default
 everything is refused, so a client is asked for nothing unless its app says so.
 
 At most 16 transfers per peer run on the receiving side, `Config::parallel` (3) on the sending one.
 There is no size limit; what does not fit the disk (32 MiB are left free) pauses with `NoSpace`,
 as early as the sender's count shows it, and goes on when there is room.
+
+`Config::before_write` is asked before each folder that is made, each piece of up to 4 MiB and each
+rename, with the path, the `Target` and the transfer. An error stops the copy with that reason, on
+both sides. After a write that failed it is asked once more, as the app may know better why.
 
 ## Measured (2026-12-22, userspace network in WSL, ARM64 laptop shared with other builds)
 

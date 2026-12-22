@@ -261,6 +261,8 @@ mod tests {
 		let p = d.join("a");
 		std::fs::write(&p, b"one").unwrap();
 		let m = std::fs::metadata(&p).unwrap();
+		// (Windows is asked for the time now, not when `m` was made.)
+		let before = change_time(&p, &m);
 		std::thread::sleep(Duration::from_millis(30));
 		let f = File::options().write(true).open(&p).unwrap();
 		std::io::Write::write_all(&mut &f, b"two").unwrap();
@@ -268,7 +270,7 @@ mod tests {
 		drop(f);
 		let n = std::fs::metadata(&p).unwrap();
 		assert!((mtime(&m) - mtime(&n)).abs() < time_step(&d));
-		assert!(change_time(&p, &n) > change_time(&p, &m));
+		assert!(change_time(&p, &n) > before);
 		assert!(placed(&p, &n) >= change_time(&p, &n));
 	}
 

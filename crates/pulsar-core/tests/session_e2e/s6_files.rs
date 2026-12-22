@@ -28,7 +28,7 @@ impl Side {
 		}
 		let mut config = Config::new(dir.join("state"));
 		let (saved, src) = (dir.join("saved"), dir.join("src"));
-		config.accept = Arc::new(move |_| Ok(saved.clone()));
+		config.accept = Arc::new(move |o| Ok(o.target_or(&saved)));
 		config.resolve = Arc::new(move |p| {
 			let p = src.join(p);
 			p.exists().then(|| Source::path(p))
@@ -221,7 +221,7 @@ async fn a_folder_arrives_whole_both_ways() {
 		(5, s.bytes, 1, false)
 	);
 	assert_eq!(s.bytes_total, Some(s.bytes));
-	assert_eq!(t.saved_as, Some(r.h.saved().join("Game")));
+	assert_eq!(t.saved_as(), Some(&*r.h.saved().join("Game")));
 	for s in [&r.c, &r.h] {
 		assert!(
 			stored(&s.config.state_dir).is_empty(),
@@ -280,8 +280,8 @@ async fn the_stream_goes_first_on_a_narrow_link() {
 pub fn count_writes(c: &mut Config) -> Arc<AtomicU64> {
 	let n = Arc::new(AtomicU64::new(0));
 	let count = n.clone();
-	c.before_write = Some(Arc::new(move |len| {
-		count.fetch_add(len as u64, SeqCst);
+	c.before_write = Some(Arc::new(move |w| {
+		count.fetch_add(w.len, SeqCst);
 		Ok(())
 	}));
 	n
@@ -353,10 +353,7 @@ async fn a_cut_link_and_a_new_session_go_on_where_it_stopped() {
 		twice <= 4 << 20,
 		"at most the block it was in is sent again: {twice}"
 	);
-	assert_eq!(
-		r.h.status(&id).unwrap().saved_as,
-		Some(r.h.saved().join("Game"))
-	);
+	assert_eq!(r.h.status(&id).unwrap().saved, [r.h.saved().join("Game")]);
 }
 
 /// Both apps end without a word and only their files are left.
@@ -683,9 +680,9 @@ async fn a_full_disk_pauses_and_goes_on_once_there_is_room() {
 	let full = room.clone();
 	let r = rig_with("full", 690, move |h, _| {
 		// Free space is reported as plenty; the writes fail, as on a disk others fill up too.
-		h.before_write = Some(Arc::new(move |n| {
-			let left = full.load(SeqCst).checked_sub(n as u64);
-			full.store(left.ok_or(std::io::ErrorKind::StorageFull)?, SeqCst);
+		h.before_write = Some(Arc::new(move |w| {
+			let left = full.load(SeqCst).checked_sub(w.len);
+			full.store(left.ok_or(Reason::NoSpace)?, SeqCst);
 			Ok(())
 		}));
 	})

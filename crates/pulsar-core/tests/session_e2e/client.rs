@@ -81,6 +81,8 @@ pub struct ClientLog {
 	pub clipboard: Mutex<Vec<String>>,
 	pub chat: Mutex<Vec<String>>,
 	pub files: Mutex<Files>,
+	/// Lines of the host's file list.
+	pub listed: Mutex<Vec<String>>,
 	pub relayed: AtomicBool,
 	/// Why the loop ended.
 	pub ended: Mutex<Option<&'static str>>,
@@ -365,6 +367,9 @@ async fn run(
 					None => match decode_data(&b) {
 						Some(DataMsg::Clipboard(s)) => log.clipboard.lock().unwrap().push(s),
 						Some(DataMsg::Chat(s)) => log.chat.lock().unwrap().push(s),
+						Some(DataMsg::FsEntries { entries, .. }) => {
+							log.listed.lock().unwrap().extend(entries.into_iter().map(|e| e.name));
+						}
 						Some(m) => match &transfers {
 							Some(t) => t.on_legacy(m),
 							None => log.files.lock().unwrap().on(m),

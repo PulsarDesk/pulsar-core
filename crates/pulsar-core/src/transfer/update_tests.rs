@@ -18,35 +18,35 @@ use super::*;
 const MIB: usize = 1 << 20;
 
 /// Two devices: `src` on one, `target` on the other.
-struct Rig {
-	dir: PathBuf,
-	id: String,
-	config: Config,
+pub(super) struct Rig {
+	pub dir: PathBuf,
+	pub id: String,
+	pub config: Config,
 	/// File bytes that were sent.
 	sent: Arc<AtomicU64>,
 	/// The link breaks after so many of them.
-	cut: Option<u64>,
+	pub cut: Option<u64>,
 	/// Fetched by the receiving side.
-	fetch: bool,
+	pub fetch: bool,
 }
 
-struct Result {
-	tx: End,
-	rx: End,
+pub(super) struct Result {
+	pub tx: End,
+	pub rx: End,
 	/// What each app was told last.
-	s: Status,
-	r: Status,
+	pub s: Status,
+	pub r: Status,
 }
 
 impl Rig {
-	fn new(name: &str) -> Self {
+	pub fn new(name: &str) -> Self {
 		let dir = test_dir(name);
 		for d in ["src/Game", "target"] {
 			std::fs::create_dir_all(dir.join(d)).unwrap();
 		}
 		let mut config = Config::new(dir.join("state"));
 		let target = dir.join("target");
-		config.accept = Arc::new(move |_| Ok(target.clone()));
+		config.accept = Arc::new(move |_| Ok(target.clone().into()));
 		config.overwrite = Some(Arc::new(|_| true));
 		Self {
 			dir,
@@ -58,15 +58,15 @@ impl Rig {
 		}
 	}
 
-	fn src(&self, p: &str) -> PathBuf {
+	pub fn src(&self, p: &str) -> PathBuf {
 		self.dir.join("src").join(p)
 	}
-	fn dst(&self, p: &str) -> PathBuf {
+	pub fn dst(&self, p: &str) -> PathBuf {
 		self.dir.join("target").join(p)
 	}
 
 	/// The same file on both sides, copied a while ago as far as the file systems tell.
-	fn both(&self, p: &str, data: &[u8]) {
+	pub fn both(&self, p: &str, data: &[u8]) {
 		put(&self.src(p), data);
 		std::thread::sleep(Duration::from_millis(5));
 		put(&self.dst(p), data);
@@ -74,11 +74,11 @@ impl Rig {
 		set_time(&self.dst(p), t);
 	}
 
-	fn run(&self, existing: Existing) -> Result {
+	pub fn run(&self, existing: Existing) -> Result {
 		self.run_from(vec![Source::path(self.src("Game"))], existing)
 	}
 
-	fn run_from(&self, sources: Vec<Source>, existing: Existing) -> Result {
+	pub fn run_from(&self, sources: Vec<Source>, existing: Existing) -> Result {
 		self.sent.store(0, SeqCst);
 		let (tx_stop, rx_stop) = (Arc::new(Stop::default()), Arc::new(Stop::default()));
 		// Bounded, as the window of a real pipe is.
@@ -134,7 +134,8 @@ impl Rig {
 			id: self.id.clone(),
 			name: name.clone(),
 			dest: String::new(),
-			sources,
+			sources: Some(sources),
+			job: None,
 			begun: false,
 			// The one who fetches decides.
 			existing: if self.fetch {
@@ -178,18 +179,20 @@ impl Rig {
 		let rx = std::thread::spawn(move || receiver::run(rx_port, inc, rx_config));
 		// ... and with their ends.
 		while !(tx.is_finished() && rx.is_finished()) {
-			for (a, other) in [(&tx, &rx_stop), (&rx, &tx_stop)] {
+			for (n, other) in [(0, &rx_stop), (1, &tx_stop)] {
+				let a = [&tx, &rx][n];
 				if a.is_finished() && !tx.is_finished() | !rx.is_finished() {
 					// The last words arrive first.
 					std::thread::sleep(Duration::from_millis(100));
 					let asked = [&s, &r].iter().any(|s| {
 						let s = s.lock().unwrap();
-						s.as_ref().is_some_and(|s: &Status| s.question().is_some())
+						s.as_ref().is_some_and(|s: &Status| s.question.is_some())
 					});
-					if asked {
-						other.asked();
-					} else {
-						other.stop(Reason::Disconnected);
+					let state = [&s, &r][n].lock().unwrap().as_ref().map(|s| s.state);
+					match state {
+						_ if asked => other.asked(),
+						Some(State::Paused(why) | State::Failed(why)) => other.stop(why),
+						_ => other.stop(Reason::Disconnected),
 					}
 				}
 			}
@@ -218,7 +221,7 @@ impl Rig {
 		r
 	}
 
-	fn sent(&self) -> usize {
+	pub fn sent(&self) -> usize {
 		self.sent.load(SeqCst) as usize
 	}
 }
@@ -231,16 +234,16 @@ impl Drop for Rig {
 	}
 }
 
-fn put(p: &Path, data: &[u8]) {
+pub(super) fn put(p: &Path, data: &[u8]) {
 	std::fs::create_dir_all(p.parent().unwrap()).unwrap();
 	std::fs::write(p, data).unwrap();
 }
 
-fn get(p: &Path) -> Vec<u8> {
+pub(super) fn get(p: &Path) -> Vec<u8> {
 	std::fs::read(p).unwrap()
 }
 
-fn set_time(p: &Path, t: SystemTime) {
+pub(super) fn set_time(p: &Path, t: SystemTime) {
 	let f = std::fs::File::options().write(true).open(p).unwrap();
 	f.set_modified(t).unwrap();
 }
@@ -256,7 +259,7 @@ fn assert_same_time(a: &Path, b: &Path) {
 	assert!((time(a) - time(b)).abs() < step, "{a:?}");
 }
 
-fn noise(len: usize, seed: u64) -> Vec<u8> {
+pub(super) fn noise(len: usize, seed: u64) -> Vec<u8> {
 	let mut x = seed ^ 0x9e37_79b9;
 	let next = |_| {
 		x = x
@@ -267,7 +270,7 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
 	(0..len).map(next).collect()
 }
 
-fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
 	fn walk(d: &Path, rel: &str, out: &mut BTreeMap<String, Vec<u8>>) {
 		for e in std::fs::read_dir(d).unwrap().flatten() {
 			let name = format!("{rel}{}", e.file_name().to_string_lossy());
@@ -304,24 +307,24 @@ fn it_asks_before_anything_is_written() {
 		assert_eq!((x.s.state, x.r.state), (State::Waiting, State::Waiting));
 		let (q, other) = if fetch { (&x.r, &x.s) } else { (&x.s, &x.r) };
 		assert_eq!(
-			q.question(),
+			q.question.clone(),
 			Some(Question {
 				folders: vec!["Game".into()],
 				answer_here: true
 			})
 		);
-		assert!(!other.question().unwrap().answer_here);
+		assert!(!other.question.clone().unwrap().answer_here);
 		assert!(tree(&r.dir) == before, "not even a journal");
 		assert_eq!(r.sent(), 0);
 
 		// The same transfer again, with an answer.
 		let x = r.run(Existing::NewCopy);
 		assert_eq!(x.rx, End::Done);
-		assert_eq!(x.r.saved_as, Some(r.dst("Game (1)")));
+		assert_eq!(x.r.saved_as(), Some(&*r.dst("Game (1)")));
 		assert!(!r.dst("Game/b").exists());
 		r.id = new_id();
 		let x = r.update();
-		assert_eq!(x.r.saved_as, Some(r.dst("Game")));
+		assert_eq!(x.r.saved_as(), Some(&*r.dst("Game")));
 		assert_eq!(get(&r.dst("Game/b")), b"new");
 		assert_eq!((r.sent(), x.r.files, x.r.bytes), (3, 2, 6));
 	}
@@ -340,7 +343,7 @@ fn the_other_side_does_not_choose_what_is_updated() {
 		.map(|n| Source::path(r.src(n)))
 		.to_vec();
 	let x = r.run_from(both.clone(), Existing::Ask);
-	assert_eq!(x.r.question().unwrap().folders, ["Game"]);
+	assert_eq!(x.r.question.clone().unwrap().folders, ["Game"]);
 	assert_eq!(r.run_from(both, Existing::Update).rx, End::Done);
 	assert_eq!(get(&r.dst("Game/a")), b"new!");
 	assert_eq!(get(&r.dst("Documents/a")), b"mine");
@@ -352,7 +355,7 @@ fn no_question_where_an_update_is_not_possible() {
 	let r = Rig::new("up-noask");
 	put(&r.src("Game/a"), b"one");
 	// Nothing there.
-	assert_eq!(r.run(Existing::Ask).r.saved_as, Some(r.dst("Game")));
+	assert_eq!(r.run(Existing::Ask).r.saved_as(), Some(&*r.dst("Game")));
 	assert_eq!(get(&r.dst("Game/a")), b"one");
 	// The host's app does not allow updates, or not of this folder.
 	for allow in [None, Some(false)] {
@@ -363,7 +366,7 @@ fn no_question_where_an_update_is_not_possible() {
 			r.id = new_id();
 			let x = r.run(how);
 			assert_eq!(x.rx, End::Done);
-			assert_ne!(x.r.saved_as, Some(r.dst("Game")), "{how:?}");
+			assert_ne!(x.r.saved_as(), Some(&*r.dst("Game")), "{how:?}");
 			assert_eq!(get(&r.dst("Game/a")), b"one");
 		}
 	}
@@ -372,7 +375,7 @@ fn no_question_where_an_update_is_not_possible() {
 	put(&r.src("save"), b"theirs");
 	put(&r.dst("save"), b"mine");
 	let x = r.run_from(vec![Source::path(r.src("save"))], Existing::Update);
-	assert_eq!(x.r.saved_as, Some(r.dst("save (1)")));
+	assert_eq!(x.r.saved_as(), Some(&*r.dst("save (1)")));
 	assert_eq!(get(&r.dst("save")), b"mine");
 }
 
@@ -534,7 +537,7 @@ fn what_is_in_the_way_stays_and_is_reported() {
 	put(&r.src("Game/x"), b"new");
 	put(&r.dst("Game"), b"mine");
 	let x = r.run(Existing::Ask);
-	assert_eq!(x.r.saved_as, Some(r.dst("Game (1)")));
+	assert_eq!(x.r.saved_as(), Some(&*r.dst("Game (1)")));
 	assert_eq!(get(&r.dst("Game")), b"mine");
 }
 
@@ -571,7 +574,7 @@ fn links_in_the_folder_are_never_followed() {
 	put(&r.src("Game/x"), b"new");
 	symlink(&out, r.dst("Game")).unwrap();
 	let x = r.run(Existing::Update);
-	assert_eq!(x.r.saved_as, Some(r.dst("Game (1)")));
+	assert_eq!(x.r.saved_as(), Some(&*r.dst("Game (1)")));
 	assert_eq!(get(&out.join("x")), b"mine");
 
 	// A folder is swapped for a link while a file for it is on its way.
@@ -777,9 +780,9 @@ fn a_full_disk_leaves_the_old_file_and_goes_on_later() {
 	put(&r.src("Game/a.pak"), &noise(9 * MIB, 2));
 	let room = Arc::new(AtomicU64::new(5 * MIB as u64));
 	let left = room.clone();
-	r.config.before_write = Some(Arc::new(move |n| {
-		let l = left.load(SeqCst).checked_sub(n as u64);
-		left.store(l.ok_or(ErrorKind::StorageFull)?, SeqCst);
+	r.config.before_write = Some(Arc::new(move |w| {
+		let l = left.load(SeqCst).checked_sub(w.len);
+		left.store(l.ok_or(Reason::NoSpace)?, SeqCst);
 		Ok(())
 	}));
 	let x = r.run(Existing::Update);
@@ -810,8 +813,8 @@ fn an_old_file_that_changes_meanwhile_is_not_mixed_in() {
 	put(&r.src("Game/a.pak"), &new);
 	let (p, once) = (r.dst("Game/a.pak"), AtomicBool::new(true));
 	// Before the first block is copied from it: the second one is not what was compared.
-	r.config.before_write = Some(Arc::new(move |_| {
-		if once.swap(false, SeqCst) {
+	r.config.before_write = Some(Arc::new(move |w| {
+		if w.len > 0 && once.swap(false, SeqCst) {
 			let mut f = std::fs::File::options().write(true).open(&p)?;
 			f.seek(SeekFrom::Start(5 * MIB as u64))?;
 			f.write_all(b"game")?;
@@ -858,7 +861,7 @@ fn several_sources_at_once() {
 			.to_vec()
 	};
 	let x = r.run_from(all(), Existing::Ask);
-	assert_eq!(x.s.question().unwrap().folders, ["Game", "Mods"]);
+	assert_eq!(x.s.question.clone().unwrap().folders, ["Game", "Mods"]);
 	let x = r.run_from(all(), Existing::Update);
 	assert_eq!(x.rx, End::Done);
 	let names: Vec<_> = tree(&r.dir.join("target")).into_keys().collect();
@@ -1108,7 +1111,7 @@ fn two_updates_of_one_folder() {
 	let a = Rig::new("up-two-a");
 	let mut b = Rig::new("up-two-b");
 	let target = a.dir.join("target");
-	b.config.accept = Arc::new(move |_| Ok(target.clone()));
+	b.config.accept = Arc::new(move |_| Ok(target.clone().into()));
 	put(&a.dst("Game/mine"), b"mine");
 	for i in 0..300 {
 		for (r, seed) in [(&a, 1), (&b, 2)] {

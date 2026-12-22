@@ -1,0 +1,641 @@
+//! Copies across windows, restarts of the app, refusing hosts, and a relay with a data limit.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
+
+use pulsar_core::service::{accept, authenticate, need_password, AuthOutcome, DataMsg};
+use pulsar_core::transfer::{
+	stored, Existing, Item, Peer, ReadAt, Reason, Source, State, Status, Transfers, Tree,
+};
+
+use super::s6_files::{assert_same, connect, rig, rig_with, tree, Side, LONG, STREAM};
+use super::*;
+
+/// The same settings in a new run of the app: nothing but the stored files is left.
+fn restarted(side: &Side) -> Side {
+	let new = Side::new(&format!(
+		"{}-again",
+		side.dir.file_name().unwrap().to_string_lossy()
+	));
+	std::fs::create_dir_all(&new.config.state_dir).unwrap();
+	for f in std::fs::read_dir(&side.config.state_dir).unwrap().flatten() {
+		std::fs::copy(f.path(), new.config.state_dir.join(f.file_name())).unwrap();
+	}
+	new
+}
+
+/// Two windows show one host. One is closed: what it copied goes on in the other, both ways.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_window_leaves_its_copies_to_the_other() {
+	let r = rig("windows", 900).await;
+	r.pair.impair(Link::delay_ms(5).rate(60_000, 100));
+	let second = connect(&r.pair, &r.c).await;
+	r.c.file("Up/a.bin", 40_000_000);
+	r.h.file("Down/b.bin", 20_000_000);
+	r.c.file("last.bin", 1_000);
+	// They run in the first window; the third waits there for a free place.
+	let up = r.up().send(vec![Source::path(r.c.src().join("Up"))], "");
+	let down = r.up().fetch("Down", true, r.c.saved());
+	until("both run", SOON, || {
+		r.h.bytes(&up) > 3_000_000 && r.c.bytes(&down) > 3_000_000
+	})
+	.await;
+	r.client.bye();
+	until("the window is closed", SOON, || {
+		r.client.log.ended().is_some()
+	})
+	.await;
+	for id in [&up, &down] {
+		until("it goes on", SOON, || {
+			(r.c.is(id, State::Running) || r.c.is(id, State::Done)) && r.c.bytes(id) > 2_000_000
+		})
+		.await;
+	}
+	// What the closed window is still told counts as well.
+	let last = r
+		.up()
+		.send(vec![Source::path(r.c.src().join("last.bin"))], "");
+	for id in [&up, &down, &last] {
+		r.done(id, LONG).await;
+	}
+	assert_same(&r.c.src(), &r.h.saved());
+	assert_same(&r.h.src(), &r.c.saved());
+	assert!(second.log.ended().is_none());
+}
+
+/// The other window can pause, continue and cancel it.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_window_controls_a_copy() {
+	let r = rig("control2", 901).await;
+	r.pair.impair(Link::delay_ms(5).rate(40_000, 100));
+	r.c.file("a.bin", 30_000_000);
+	let id = r.up().send(vec![Source::path(r.c.src().join("a.bin"))], "");
+	until("it runs", SOON, || r.h.bytes(&id) > 2_000_000).await;
+	let second = connect(&r.pair, &r.c).await;
+	// (A new session takes over what runs, as the old one may be dead already.)
+	until("it runs on", SOON, || r.h.bytes(&id) > 6_000_000).await;
+	let paused = State::Paused(Reason::Paused);
+	for t in [r.up(), second.transfers.as_ref().unwrap()] {
+		t.pause(&id);
+		until("paused", SOON, || {
+			r.c.is(&id, paused) && r.h.is(&id, paused)
+		})
+		.await;
+		t.resume(&id);
+		until("it goes on", SOON, || r.h.is(&id, State::Running)).await;
+	}
+	r.up().cancel(&id);
+	let over = State::Failed(Reason::Cancelled);
+	until("cancelled", SOON, || r.c.is(&id, over) && r.h.is(&id, over)).await;
+	assert!(tree(&r.h.saved()).is_empty());
+	assert!(stored(&r.c.config.state_dir).is_empty());
+}
+
+/// A new run of the app hears at once what is unfinished, how far it is and why it stands still.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_unfinished_is_told_at_the_start() {
+	let mut r = rig("told", 902).await;
+	r.pair.impair(Link::delay_ms(5).rate(60_000, 100));
+	r.c.file("Game/a.bin", 30_000_000);
+	r.h.file("b.bin", 30_000_000);
+	let up = r.up().send(vec![Source::path(r.c.src().join("Game"))], "");
+	let down = r.up().fetch("b.bin", false, r.c.saved());
+	until("it runs", SOON, || r.h.bytes(&up) > 5_000_000).await;
+	r.up().pause(&up);
+	until("it runs", SOON, || r.c.bytes(&down) > 5_000_000).await;
+	r.up().pause(&down);
+	let why = State::Paused(Reason::Paused);
+	until("paused", SOON, || r.c.is(&up, why) && r.c.is(&down, why)).await;
+	let (sent, got) = (r.c.bytes(&up), r.c.bytes(&down));
+	r.client.bye();
+	until("left", SOON, || r.client.log.ended().is_some()).await;
+
+	let again = restarted(&r.c);
+	let left = stored(&again.config.state_dir);
+	assert_eq!(left.len(), 2);
+	for s in &left {
+		assert_eq!((s.paused, s.reason), (true, Some(Reason::Paused)));
+		assert!(s.outgoing == (s.id == up));
+		assert_eq!(s.bytes_total, Some(30_000_000), "{s:?}");
+		let at = if s.outgoing { sent } else { got };
+		assert!(s.bytes > 0 && s.bytes <= at, "{} of {at}", s.bytes);
+	}
+	r.client = connect(&r.pair, &again).await;
+	until("told", SOON, || again.is(&up, why) && again.is(&down, why)).await;
+	for id in [&up, &down] {
+		let s = again.status(id).unwrap();
+		assert!(
+			s.bytes > 3_000_000 && s.bytes_total == Some(30_000_000),
+			"{s:?}"
+		);
+	}
+	secs(1).await;
+	assert!(again.is(&up, why), "it waits for the user");
+	r.pair.impair(Link::delay_ms(5));
+	r.up().resume(&up);
+	r.up().resume(&down);
+	until("done", LONG, || {
+		again.is(&up, State::Done) && again.is(&down, State::Done)
+	})
+	.await;
+	assert_same(&r.c.src(), &r.h.saved());
+	assert_same(&r.h.src(), &r.c.saved());
+}
+
+/// An app's own files: a folder with one big file.
+struct Doc(Arc<Vec<u8>>);
+
+impl ReadAt for Doc {
+	fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+		let rest = &self.0[self.0.len().min(offset as usize)..];
+		let n = rest.len().min(buf.len());
+		buf[..n].copy_from_slice(&rest[..n]);
+		Ok(n)
+	}
+}
+
+impl Tree for Doc {
+	fn item(&self, id: &str) -> std::io::Result<Item> {
+		Ok(Item {
+			id: id.into(),
+			name: "film.mkv".into(),
+			folder: id.is_empty(),
+			size: if id.is_empty() {
+				0
+			} else {
+				self.0.len() as u64
+			},
+			modified: 1_700_000_000_000,
+		})
+	}
+	fn list(&self, _: &str) -> std::io::Result<Vec<Item>> {
+		Ok(vec![self.item("content://film")?])
+	}
+	fn open(&self, _: &str) -> std::io::Result<Box<dyn ReadAt>> {
+		Ok(Box::new(Doc(self.0.clone())))
+	}
+}
+
+/// Picked documents, a folder with a filter, and an open file: after a restart they go on if the
+/// app can make them again, and are given up with a reason if not.
+#[tokio::test(flavor = "multi_thread")]
+async fn sources_only_the_app_can_make_after_a_restart() {
+	let mut written = None;
+	let mut r = rig_with("sources", 903, |h, _| {
+		written = Some(super::s6_files::count_writes(h))
+	})
+	.await;
+	let written = written.unwrap();
+	let film = Arc::new(std::fs::read(r.c.file("film", 12_000_000)).unwrap());
+	r.c.file("Home/a.bin", 12_000_000);
+	r.c.file("Home/private/key", 100);
+	let filtered =
+		|home: &Path| Source::path(home.join("Home")).filter(|p| !p.ends_with("private"));
+	r.pair.impair(Link::delay_ms(5).rate(60_000, 100));
+	let picked = |d: &Arc<Vec<u8>>| Source::tree("Films", Arc::new(Doc(d.clone())));
+	let open = std::fs::File::open(r.c.src().join("film")).unwrap();
+	let fd = {
+		use std::os::fd::AsRawFd;
+		format!("/proc/self/fd/{}", open.as_raw_fd())
+	};
+	let sources = [
+		picked(&film).key("doc 1"),
+		filtered(&r.c.src()).key("home"),
+		picked(&film),
+		filtered(&r.c.src()),
+		Source::path(&fd).named("open.bin").key("fd"),
+		Source::path(&fd).named("unkeyed.bin"),
+	];
+	let ids = sources.map(|s| r.up().send(vec![s], ""));
+	until("two run", LONG, || {
+		r.h.bytes(&ids[0]) > 5_000_000 && r.h.bytes(&ids[1]) > 5_000_000
+	})
+	.await;
+	r.client.bye();
+	until("left", SOON, || r.client.log.ended().is_some()).await;
+	let lost = State::Paused(Reason::Disconnected);
+	until("told", SOON, || ids.iter().all(|id| r.c.is(id, lost))).await;
+
+	let mut again = restarted(&r.c);
+	let names: Vec<_> = stored(&again.config.state_dir)
+		.into_iter()
+		.map(|s| s.id)
+		.collect();
+	for (i, id) in ids.iter().enumerate() {
+		assert_eq!(names.contains(id), [0, 1, 4].contains(&i), "{i}");
+	}
+	let (src, f) = (r.c.src(), film.clone());
+	again.config.restore = Arc::new(move |key| match key {
+		"doc 1" => Some(picked(&f)),
+		"home" => Some(filtered(&src)),
+		// A path of an open file, but not the old one.
+		_ => None,
+	});
+	let before = written.load(SeqCst);
+	r.pair.impair(Link::delay_ms(5));
+	r.client = connect(&r.pair, &again).await;
+	for id in &ids[..2] {
+		until("it goes on", LONG, || again.is(id, State::Done)).await;
+	}
+	assert!(
+		written.load(SeqCst) - before < 16_000_000,
+		"not from the start"
+	);
+	for id in &ids[2..4] {
+		until("told", SOON, || {
+			again.is(id, State::Failed(Reason::SourceLost))
+		})
+		.await;
+	}
+	until("told", SOON, || {
+		again.is(&ids[4], State::Paused(Reason::SourceLost))
+	})
+	.await;
+	assert!(again.status(&ids[5]).is_none(), "never stored");
+	// (Their names came first or second.)
+	let there = |id: &str| r.h.status(id).unwrap().saved[0].clone();
+	assert!(std::fs::read(there(&ids[0]).join("film.mkv")).unwrap() == *film);
+	let home: Vec<_> = tree(&there(&ids[1])).into_keys().collect();
+	assert_eq!(home, ["a.bin"]);
+}
+
+/// Within one run a filter and picked documents go on after a dropped connection by themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_goes_on_after_a_dropped_connection() {
+	let mut r = rig("refilter", 904).await;
+	r.pair.impair(Link::delay_ms(5).rate(60_000, 100));
+	r.c.file("Home/a.bin", 20_000_000);
+	r.c.file("Home/z/key", 100);
+	let home = Source::path(r.c.src().join("Home")).filter(|p| !p.ends_with("z"));
+	let id = r.up().send(vec![home], "");
+	until("it runs", SOON, || r.h.bytes(&id) > 6_000_000).await;
+	drop(r.client);
+	until("told", SOON, || {
+		r.c.is(&id, State::Paused(Reason::Disconnected))
+	})
+	.await;
+	r.pair.impair(Link::delay_ms(5));
+	r.client = connect(&r.pair, &r.c).await;
+	r.done(&id, LONG).await;
+	let got: Vec<_> = tree(&r.h.saved()).into_keys().collect();
+	assert_eq!(got, ["Home", "Home/a.bin"]);
+}
+
+/// The other side is told what is wrong with the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_drive_of_the_target_is_gone() {
+	let there = Arc::new(AtomicBool::new(true));
+	let t = there.clone();
+	let r = rig_with("drive", 905, move |h, _| {
+		let is_there = move || t.load(SeqCst).then_some(()).ok_or(Reason::NoDrive);
+		let (ask, saved) = (is_there.clone(), h.accept.clone());
+		h.accept = Arc::new(move |o| ask().and_then(|_| saved(o)));
+		h.before_write = Some(Arc::new(move |_| is_there()));
+	})
+	.await;
+	r.pair.impair(Link::delay_ms(5).rate(60_000, 100));
+	r.c.file("a.bin", 20_000_000);
+	let id = r.up().send(vec![Source::path(r.c.src().join("a.bin"))], "");
+	until("it runs", SOON, || r.h.bytes(&id) > 5_000_000).await;
+	there.store(false, SeqCst);
+	let why = State::Paused(Reason::NoDrive);
+	until("both know", SOON, || r.c.is(&id, why) && r.h.is(&id, why)).await;
+	r.up().resume(&id);
+	secs(1).await;
+	assert!(r.c.is(&id, why) && r.h.is(&id, why), "asked again");
+	assert_eq!(
+		stored(&r.c.config.state_dir)[0].reason,
+		Some(Reason::NoDrive)
+	);
+	there.store(true, SeqCst);
+	r.pair.impair(Link::delay_ms(5));
+	r.up().resume(&id);
+	r.done(&id, LONG).await;
+	assert_same(&r.c.src(), &r.h.saved());
+}
+
+/// The host asks for the password again instead of serving: nothing waits for that without a word,
+/// and once it serves the copy goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_wants_the_password_again() {
+	let pair = Pair::new(906, NetworkMode::Auto).await;
+	let (h, c) = (Side::new("locked-h"), Side::new("locked-c"));
+	let (serves, asks) = (
+		Arc::new(AtomicBool::new(false)),
+		Arc::new(AtomicBool::new(false)),
+	);
+	let (node, config) = (pair.host_node.clone(), h.config.clone());
+	let (open, asking) = (serves.clone(), asks.clone());
+	let host = tokio::spawn(async move {
+		let mut session = node.next_incoming().await.unwrap();
+		let mut transfers = None;
+		while let Some(b) = session.recv().await {
+			if !open.load(SeqCst) {
+				transfers = None;
+				let _ = match asking.load(SeqCst) {
+					true => need_password(&mut session).await,
+					false => accept(&mut session).await,
+				};
+				continue;
+			}
+			if transfers.is_none() {
+				transfers = Some(Transfers::start(&session, config.clone()).await);
+			}
+			transfers.as_ref().unwrap().on_payload(&b);
+		}
+	});
+	let mut session = pair.connect().await.expect("connect");
+	let r = authenticate(&mut session, "").await.expect("authenticate");
+	assert_eq!(r, AuthOutcome::Accepted);
+	asks.store(true, SeqCst);
+	let t = Transfers::start(&session, c.config.clone()).await;
+	let mine = t.clone();
+	let client = tokio::spawn(async move {
+		while let Some(b) = session.recv().await {
+			mine.on_payload(&b);
+		}
+	});
+	let f = c.file("a.bin", 3_000_000);
+	let id = t.send(vec![Source::path(f)], "");
+	let gone = State::Paused(Reason::Disconnected);
+	until("told", SOON, || c.is(&id, gone)).await;
+	assert_ne!(t.peer(), Peer::Old);
+	serves.store(true, SeqCst);
+	until("it goes on", SOON, || {
+		c.is(&id, State::Done) && h.is(&id, State::Done)
+	})
+	.await;
+
+	// Again in the middle of one.
+	let f = c.file("b.bin", 40_000_000);
+	let id = t.send(vec![Source::path(f)], "");
+	until("it runs", SOON, || h.bytes(&id) > 1_000_000).await;
+	serves.store(false, SeqCst);
+	until("told", SOON, || c.is(&id, gone)).await;
+	serves.store(true, SeqCst);
+	until("it goes on", LONG, || {
+		c.is(&id, State::Done) && h.is(&id, State::Done)
+	})
+	.await;
+	assert_same(&c.src(), &h.saved());
+	host.abort();
+	client.abort();
+}
+
+/// Without control nothing waits for ever, on either side, and an old client is told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_control_is_said() {
+	let r = rig("denied", 907).await;
+	r.host.view_only.store(true, SeqCst);
+	r.h.file("a.bin", 1000);
+	let id = r
+		.down()
+		.send(vec![Source::path(r.h.src().join("a.bin"))], "");
+	let why = State::Paused(Reason::NoControl);
+	until("told", SOON, || r.h.is(&id, why)).await;
+	r.host.view_only.store(false, SeqCst);
+	r.down().resume(&id);
+	r.done(&id, LONG).await;
+
+	let pair = Pair::new(908, NetworkMode::Auto).await;
+	let h = Side::new("denied-old-h");
+	let host = pair.host(Policy::unattended().files(h.config.clone()));
+	let client = start(pair.connect().await.expect("connect"), Play::fixed(STREAM)).await;
+	until("it streams", SOON, || client.log.frames() > 10).await;
+	host.view_only.store(true, SeqCst);
+	for id in 0..5 {
+		client.data(DataMsg::FileBegin {
+			id,
+			name: "b.txt".into(),
+			size: 5,
+			chunks: 1,
+		});
+		client.data(DataMsg::FileChunk {
+			id,
+			index: 0,
+			data: b"hello".to_vec(),
+		});
+		client.data(DataMsg::FileEnd { id });
+	}
+	let said = || client.log.listed.lock().unwrap().clone();
+	until("told", SOON, || !said().is_empty()).await;
+	secs(1).await;
+	assert_eq!(
+		said(),
+		["No permission: the other device has not given you control"]
+	);
+	let t = host.transfers.lock().unwrap().clone().unwrap();
+	assert_eq!(t.peer(), Peer::Old, "it sent the old way");
+	assert!(tree(&h.saved()).is_empty());
+	// Later once more, and another reason in other words.
+	secs(2).await;
+	host.view_only.store(false, SeqCst);
+	client.data(DataMsg::FileBegin {
+		id: 9,
+		name: "c.txt".into(),
+		size: u64::MAX / 4,
+		chunks: u32::MAX,
+	});
+	until("told", SOON, || said().len() == 2).await;
+	assert_ne!(said()[0], said()[1]);
+}
+
+// ---- A relay with a data limit ----
+
+const TOTAL: u64 = 40_000_000;
+
+/// The relay drops everything after `TOTAL` bytes. Tells the host, the client, or nobody.
+async fn limited(seed: u64, name: &str, told: [bool; 2]) -> (Pair, Side, Side) {
+	let limits = pulsar_relay::Limits {
+		per_session_total: Some(TOTAL),
+		..Default::default()
+	};
+	let world = World::with_limits(seed, limits).await;
+	let pair = Pair::in_world(world, NetworkMode::RelayOnly).await;
+	for (node, tell) in [pair.h, pair.c].into_iter().zip(told) {
+		pair.world.tell_total(node, if tell { TOTAL } else { 0 });
+	}
+	let sides = ["h", "c"].map(|s| Side::new(&format!("{name}-{s}")));
+	let [h, c] = sides;
+	(pair, h, c)
+}
+
+/// What the relay counts: the payloads, without its own wrapping.
+fn through(pair: &Pair) -> u64 {
+	pair.world.count(pair.h, End::Relay).bytes + pair.world.count(pair.c, End::Relay).bytes
+}
+
+/// Whichever side was told, and whoever sends: the copy stops in time, says why on both sides, and
+/// the picture goes on. Only the user can continue it, in another session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_stops_before_the_relays_data_limit() {
+	for (i, (told, up)) in [
+		([true, false], true),
+		([false, true], true),
+		([false, true], false),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let (pair, h, c) = limited(910 + i as u64, &format!("total{i}"), told).await;
+		let host = pair.host(Policy::unattended().files(h.config.clone()));
+		let mut client = connect(&pair, &c).await;
+		let from = if up { &c } else { &h };
+		from.file("a.bin", 34_000_000);
+		let start = |t: Transfers| t.send(vec![Source::path(from.src().join("a.bin"))], "");
+		let id = start(if up {
+			client.transfers.clone().unwrap()
+		} else {
+			host.transfers.lock().unwrap().clone().unwrap()
+		});
+		let why = State::Paused(Reason::RelayLimit);
+		until("both know", LONG, || h.is(&id, why) && c.is(&id, why)).await;
+		let used = through(&pair);
+		eprintln!(
+			"stopped at {used} of {TOTAL}, {} copied",
+			c.bytes(&id).max(h.bytes(&id))
+		);
+		assert!(used > TOTAL * 65 / 100 && used < TOTAL * 82 / 100, "{used}");
+		assert_eq!(
+			stored(&from.config.state_dir)[0].reason,
+			Some(Reason::RelayLimit)
+		);
+		// Not in this session.
+		client.transfers.as_ref().unwrap().resume(&id);
+		secs(2).await;
+		assert!(h.is(&id, why) && c.is(&id, why));
+		let frames = client.log.frames();
+		secs(3).await;
+		assert!(client.log.frames() > frames + 150, "the picture goes on");
+		assert!(client.log.ended().is_none());
+
+		// Nor by itself in the next one.
+		client.bye();
+		until("left", SOON, || client.log.ended().is_some()).await;
+		client = connect(&pair, &c).await;
+		secs(3).await;
+		assert!(h.is(&id, why) && c.is(&id, why));
+		client.transfers.as_ref().unwrap().resume(&id);
+		until("done", LONG, || {
+			h.is(&id, State::Done) && c.is(&id, State::Done)
+		})
+		.await;
+		assert_same(&from.src(), &if up { h.saved() } else { c.saved() });
+	}
+}
+
+/// Dropping the connection again and again does not get round it either.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnects_do_not_get_round_the_data_limit() {
+	let (pair, h, c) = limited(915, "round", [true, true]).await;
+	let _host = pair.host(Policy::unattended().files(h.config.clone()));
+	pair.impair(Link::delay_ms(5).rate(40_000, 100));
+	c.file("a.bin", 60_000_000);
+	let mut client = connect(&pair, &c).await;
+	let id = client
+		.transfers
+		.as_ref()
+		.unwrap()
+		.send(vec![Source::path(c.src().join("a.bin"))], "");
+	let why = State::Paused(Reason::RelayLimit);
+	let mut sessions = 1;
+	for at in [10_000_000, 20_000_000, 40_000_000, 60_000_000] {
+		until("it runs", LONG, || h.bytes(&id) >= at || c.is(&id, why)).await;
+		if c.is(&id, why) {
+			break;
+		}
+		client.bye();
+		until("left", SOON, || client.log.ended().is_some()).await;
+		client = connect(&pair, &c).await;
+		sessions += 1;
+	}
+	assert!(c.is(&id, why) && sessions == 3, "{sessions}");
+	let got = h.bytes(&id);
+	assert!(got > 18_000_000 && got < 30_000_000, "{got}");
+}
+
+/// A relay that says nothing: as before, the copy runs until the relay drops the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_does_not_tell_its_limit() {
+	let (pair, h, c) = limited(916, "untold", [false, false]).await;
+	let _host = pair.host(Policy::unattended().files(h.config.clone()));
+	c.file("a.bin", 60_000_000);
+	let client = connect(&pair, &c).await;
+	let t = client.transfers.clone().unwrap();
+	let id = t.send(vec![Source::path(c.src().join("a.bin"))], "");
+	until("the session is over", LONG, || client.log.ended().is_some()).await;
+	until("told", SOON, || {
+		c.is(&id, State::Paused(Reason::Disconnected))
+	})
+	.await;
+	assert!(h.bytes(&id) > 25_000_000, "{}", h.bytes(&id));
+}
+
+/// The real thing, without the test's help.
+#[ignore = "needs a pulsar-relay that sends SessionExt; the locked one does not yet"]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_itself_tells_its_limit() {
+	let limits = pulsar_relay::Limits {
+		per_session_total: Some(TOTAL),
+		..Default::default()
+	};
+	let world = World::with_limits(918, limits).await;
+	let pair = Pair::in_world(world, NetworkMode::RelayOnly).await;
+	let (h, c) = (Side::new("real-h"), Side::new("real-c"));
+	let _host = pair.host(Policy::unattended().files(h.config.clone()));
+	c.file("a.bin", 45_000_000);
+	let client = connect(&pair, &c).await;
+	let t = client.transfers.clone().unwrap();
+	let id = t.send(vec![Source::path(c.src().join("a.bin"))], "");
+	let why = State::Paused(Reason::RelayLimit);
+	until("both know", LONG, || h.is(&id, why) && c.is(&id, why)).await;
+	let used = through(&pair);
+	assert!(used > TOTAL * 65 / 100 && used < TOTAL * 82 / 100, "{used}");
+	assert!(client.log.ended().is_none());
+}
+
+/// On a direct path there is no such limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_path_has_no_data_limit() {
+	let limits = pulsar_relay::Limits {
+		per_session_total: Some(5_000_000),
+		..Default::default()
+	};
+	let world = World::with_limits(917, limits).await;
+	let pair = Pair::in_world(world, NetworkMode::Auto).await;
+	pair.world.tell_total(pair.h, 5_000_000);
+	pair.world.tell_total(pair.c, 5_000_000);
+	let (h, c) = (Side::new("direct-h"), Side::new("direct-c"));
+	let _host = pair.host(Policy::unattended().files(h.config.clone()));
+	let client = connect(&pair, &c).await;
+	c.file("a.bin", 20_000_000);
+	let t = client.transfers.as_ref().unwrap();
+	let id = t.send(vec![Source::path(c.src().join("a.bin"))], "");
+	until("done", LONG, || {
+		h.is(&id, State::Done) && c.is(&id, State::Done)
+	})
+	.await;
+	assert_same(&c.src(), &h.saved());
+}
+
+/// The serialized form is what the apps hand to their pages.
+#[test]
+fn a_status_as_json() {
+	let s = Status {
+		state: State::Paused(Reason::RelayLimit),
+		saved: vec!["/a".into()],
+		saved_count: 1,
+		..Status::default()
+	};
+	let v = serde_json::to_value(&s).unwrap();
+	assert_eq!(
+		(&v["state"], &v["reason"]),
+		(&"paused".into(), &"relay_limit".into())
+	);
+	assert_eq!(
+		(&v["question"], &v["saved"][0]),
+		(&serde_json::Value::Null, &"/a".into())
+	);
+	assert_eq!(serde_json::to_value(Existing::Update).unwrap(), "update");
+}

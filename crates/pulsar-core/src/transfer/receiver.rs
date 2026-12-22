@@ -24,7 +24,7 @@ use super::paths::{self, Rules};
 use super::store::{self, Head, Record as Journal};
 use super::wire::{Control, Entry, Problem, Record, BLOCK};
 use super::work::{Claim, End, Port, Reporter};
-use super::{Config, Existing, Obstacle, Offer, Question, Reason, State};
+use super::{Config, Existing, Obstacle, Offer, Question, Reason, State, Target, Write as Writing};
 
 /// Free space that is left alone.
 pub const SPARE: u64 = 32 * 1024 * 1024;
@@ -92,31 +92,53 @@ fn receive(
 	} else {
 		0
 	};
-	let into = inc.into;
-	let requested = into.is_some();
-	let ask = || match &into {
-		Some(dir) => Ok(dir.clone()),
-		None => (config.accept)(&Offer {
-			requested: false,
-			name: name.clone(),
-			folder: inc.folder,
-			dest: inc.dest.clone(),
-		}),
-	};
-	let journal = match Journal::load(&config.state_dir, &inc.peer, &inc.id) {
-		Some(mut j) => {
-			// It was complete: this may be a sender that did not hear so, or one that uses an old
-			// permission to send more.
-			if j.ended() {
-				if let Err(why) = ask() {
-					j.end();
-					return Err(why);
-				}
-			}
-			j
+	let requested = inc.into.is_some();
+	let (dir, peer, id) = (&config.state_dir, &inc.peer[..], &inc.id[..]);
+	let before = Journal::head(dir, peer, id);
+	let going_on = store::started(dir, peer, id).is_some();
+	// A transfer that was complete is asked about as well: this may be a sender that did not hear
+	// so, or one that uses an old permission to send more.
+	let target = (config.accept)(&Offer {
+		id: inc.id.clone(),
+		peer: inc.peer.clone(),
+		requested,
+		going_on,
+		target: match &before {
+			Some(h) => Some(h.target.clone()),
+			None => inc.into.map(Target::from),
+		},
+		name: name.clone(),
+		folder: inc.folder,
+		dest: inc.dest.clone(),
+	});
+	let stays = |t: &Target| before.as_ref().is_some_and(|h| h.target.folder == t.folder);
+	let target = target.and_then(|t| {
+		// What made it is gone: most likely its drive. Never go on beside it.
+		if going_on && stays(&t) && !t.folder.is_dir() {
+			return Err(Reason::NoFolder);
 		}
+		may_write(&config, peer, id, &t, &t.folder, 0)?;
+		Ok(t)
+	});
+	let target = match target {
+		Ok(t) => t,
+		Err(why) => {
+			if why.resumable() {
+				store::note_stop(dir, peer, id, why);
+			} else if going_on {
+				store::forget(dir, peer, id);
+			}
+			return Err(why);
+		}
+	};
+	if before.is_some() && !(stays(&target) && target.folder.is_dir()) {
+		// The app wants it somewhere else now; or it was complete, and all of it is gone.
+		store::forget(dir, peer, id);
+	}
+	let journal = match Journal::load(dir, peer, id) {
+		Some(j) => j,
 		None => {
-			let root = ask()?;
+			let root = &target.folder;
 			let mode = match inc.existing {
 				Some(m) if inc.folder && (requested || config.overwrite.is_some()) => m,
 				_ => Existing::NewCopy,
@@ -131,10 +153,10 @@ fn receive(
 				folders.retain(|f| local(f) == asked.to_lowercase());
 			}
 			if mode != Existing::NewCopy {
-				let (rules, mut names) = (paths::probe(&root), Names::default());
+				let (rules, mut names) = (paths::probe(root), Names::default());
 				let mut seen = HashSet::new();
 				folders.retain(|f| {
-					seen.insert(f.clone()) && can_update(&root, f, rules, &mut names, &config)
+					seen.insert(f.clone()) && can_update(root, f, rules, &mut names, &config)
 				});
 			}
 			if mode == Existing::Ask && !folders.is_empty() {
@@ -149,19 +171,19 @@ fn receive(
 				}
 				return Err(Reason::Other);
 			}
-			std::fs::create_dir_all(&root).map_err(|e| disk(&e))?;
+			std::fs::create_dir_all(root).map_err(|e| target_error(&e))?;
 			let head = Head {
 				peer: inc.peer.clone(),
 				id: inc.id.clone(),
 				name: name.clone(),
-				root,
+				target,
 				update: if mode == Existing::Update {
 					folders
 				} else {
 					Vec::new()
 				},
 			};
-			Journal::create(&config.state_dir, head).map_err(|e| disk(&e))?
+			Journal::create(dir, head).map_err(|e| disk(&e))?
 		}
 	};
 	let update = !journal.head.update.is_empty();
@@ -172,15 +194,52 @@ fn receive(
 	}
 	let mut s = Saver::new(journal, config);
 	(s.clock, s.modern) = (clock, inc.modern);
-	port.control(Control::Accept { update })?;
-	report.set(State::Running);
-	let r = s.work(port, report);
+	report.status.folder = Some(s.root.clone());
+	for here in &s.journal.top {
+		report.saved(s.root.join(here));
+	}
+	let r = port.control(Control::Accept { update }).and_then(|_| {
+		report.set(State::Running);
+		s.work(port, report)
+	});
 	s.close();
-	match &r {
-		Err(why) if !why.resumable() => s.journal.discard(),
-		_ => {}
+	let r = r.map_err(|why| match why {
+		// Perhaps the app knows better what happened to the target.
+		why if why.target_failed() => match s.may_write(&s.root, 0) {
+			Err(better) => better,
+			Ok(()) if !s.root.is_dir() => Reason::NoFolder,
+			Ok(()) => why,
+		},
+		_ if port.stop.on() => port.stop.why(),
+		why => why,
+	});
+	match r {
+		Err(why) if why.resumable() => s.journal.stopped(why),
+		Err(_) => s.journal.discard(),
+		Ok(()) => {}
 	}
 	r
+}
+
+/// Does the app let this be written now?
+pub fn may_write(
+	config: &Config,
+	peer: &str,
+	id: &str,
+	target: &Target,
+	path: &Path,
+	len: u64,
+) -> Result<(), Reason> {
+	match &config.before_write {
+		Some(ask) => ask(&Writing {
+			id,
+			peer,
+			target,
+			path,
+			len,
+		}),
+		None => Ok(()),
+	}
 }
 
 /// Something else has the file open for a moment (Windows: a virus scanner, the search index).
@@ -231,8 +290,18 @@ fn can_update(root: &Path, folder: &str, rules: Rules, names: &mut Names, config
 	})
 }
 
+/// An error at the target folder itself, where nothing could be made.
+pub fn target_error(e: &std::io::Error) -> Reason {
+	match e.kind() {
+		ErrorKind::PermissionDenied => Reason::ReadOnly,
+		ErrorKind::NotFound | ErrorKind::NotADirectory => Reason::NoFolder,
+		_ => disk(e),
+	}
+}
+
 pub fn disk(e: &std::io::Error) -> Reason {
 	match e.kind() {
+		ErrorKind::ReadOnlyFilesystem => Reason::ReadOnly,
 		ErrorKind::InvalidFilename | ErrorKind::InvalidInput => Reason::BadName,
 		ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge => {
 			Reason::NoSpace
@@ -395,6 +464,8 @@ struct Current {
 	block: Sha256,
 	in_block: u64,
 	unflushed: u64,
+	/// Checksum of the last block.
+	sum: Option<[u8; 32]>,
 }
 
 /// The number to try next for a taken name: a folder may hold thousands that collide.
@@ -409,7 +480,7 @@ pub fn free_name(
 	dir: bool,
 	numbers: &mut Numbers,
 	make: impl Fn(&Path) -> std::io::Result<()>,
-) -> Result<String, Reason> {
+) -> std::io::Result<String> {
 	let join = |n: &str| {
 		if parent.is_empty() {
 			n.to_string()
@@ -447,7 +518,7 @@ pub fn free_name(
 					n + 1
 				};
 			}
-			Err(e) => return Err(disk(&e)),
+			Err(e) => return Err(e),
 		}
 	}
 }
@@ -474,11 +545,13 @@ struct Saver {
 	claimed: HashMap<u64, u64>,
 	/// Update: folders [`Config::overwrite`] agreed to.
 	agreed: HashSet<String>,
+	/// The names at the top that the journal has.
+	tops: HashSet<String>,
 }
 
 impl Saver {
 	fn new(journal: Journal, config: Config) -> Self {
-		let root = journal.head.root.clone();
+		let root = journal.head.target.folder.clone();
 		let step = if !journal.head.update.is_empty() {
 			existing::time_step(&root)
 		} else {
@@ -487,6 +560,7 @@ impl Saver {
 		Self {
 			rules: paths::probe(&root),
 			root,
+			tops: journal.top.iter().cloned().collect(),
 			journal,
 			config,
 			queue: VecDeque::new(),
@@ -528,9 +602,12 @@ impl Saver {
 				}
 				Some(Record::Check(sum)) => self.check(&sum)?,
 				Some(Record::Control(c)) => match c {
-					Control::Totals { files, bytes, .. } => {
+					Control::Totals { files, bytes, done } => {
 						(report.status.files_total, report.status.bytes_total) =
 							(Some(files), Some(bytes));
+						if done {
+							self.journal.totals(files, bytes).map_err(|e| disk(&e))?;
+						}
 						// How much of an update is there already shows only file by file.
 						if !self.updates() {
 							// Refuse early what will not fit. What an earlier session saved counts,
@@ -583,6 +660,12 @@ impl Saver {
 		}
 	}
 
+	/// A path of the target folder, relative to it.
+	fn below(&self, path: &Path) -> String {
+		let below = path.strip_prefix(&self.root).unwrap_or(path);
+		below.to_string_lossy().replace('\\', "/")
+	}
+
 	/// The local path of a name in a folder.
 	fn at(&self, rel: &str) -> PathBuf {
 		if rel.is_empty() {
@@ -626,14 +709,39 @@ impl Saver {
 			}
 		};
 		if names.len() == 1 {
-			report.status.saved_as.get_or_insert(self.root.join(&here));
+			self.top(&here, report)?;
 		}
 		Ok(here)
 	}
 
+	/// This file or folder at the top of the transfer is here.
+	fn top(&mut self, here: &str, report: &mut Reporter) -> Result<(), Reason> {
+		if self.tops.insert(here.into()) {
+			self.journal.add_top(here).map_err(|e| disk(&e))?;
+			report.saved(self.root.join(here));
+		}
+		Ok(())
+	}
+
+	/// ... to the partial file.
+	fn may_fill(&self, len: u64) -> Result<(), Reason> {
+		let c = self.current.as_ref().ok_or(Reason::Protocol)?;
+		self.may_write(&self.temp(&c.entry), len)
+	}
+
+	/// Does the app let this be written now?
+	fn may_write(&self, path: &Path, len: u64) -> Result<(), Reason> {
+		let h = &self.journal.head;
+		may_write(&self.config, &h.peer, &h.id, &h.target, path, len)
+	}
+
 	fn new_dir(&mut self, parent: &str, name: &str) -> Result<String, Reason> {
-		free_name(&self.root, parent, name, true, &mut self.numbers, |p| {
-			std::fs::create_dir(p)
+		self.may_write(&self.at(parent).join(name), 0)?;
+		let make = |p: &Path| std::fs::create_dir(p);
+		let made = free_name(&self.root, parent, name, true, &mut self.numbers, make);
+		made.map_err(|e| match parent {
+			"" => target_error(&e),
+			_ => disk(&e),
 		})
 	}
 
@@ -662,6 +770,7 @@ impl Saver {
 			Spot::Dir(h) if self.may_dir(&h) => Ok(Some(h)),
 			Spot::Free(h) if self.may_dir(&h) => {
 				let path = self.at(&h);
+				self.may_write(&path, 0)?;
 				match std::fs::create_dir(&path) {
 					// Another transfer that updates the same folder, most likely.
 					Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
@@ -784,7 +893,7 @@ impl Saver {
 		// of what is there now: a power cut can bring the old file back, and somebody may have
 		// written to it while the transfer was paused.
 		let saved = self.journal.saved.get(&store::path_hash(&e.path));
-		if saved.is_some_and(|s| s.0 == 0) {
+		if saved.is_some_and(|s| s.sig == 0 || s.doubt.is_some()) {
 			return Compared::Unsure;
 		}
 		// A coarse clock proves less; then the sender's other time has to help.
@@ -858,20 +967,18 @@ impl Saver {
 			};
 		}
 		let sig = store::signature(&e);
-		if self
-			.journal
-			.saved
-			.get(&store::path_hash(&e.path))
-			.is_some_and(|s| *s == (sig, e.size))
-		{
+		let saved = self.journal.saved.get(&store::path_hash(&e.path));
+		// (Without a time it may be another file by now.)
+		if saved.is_some_and(|s| (s.sig, s.size) == (sig, e.size)) && e.mtime >= 0 {
 			let there = self
 				.saved_at(&e, &names)
 				.and_then(|p| Some((std::fs::symlink_metadata(&p).ok()?, p)));
-			if let Some((_, p)) = there.filter(|(m, _)| m.is_file() && m.len() == e.size) {
+			let there = there.filter(|(m, _)| m.is_file() && m.len() == e.size);
+			if let Some((_, p)) = there.filter(|(_, p)| self.journal.read_back(&e, p)) {
 				report.status.files += 1;
 				report.status.bytes += e.size;
-				if names.len() == 1 {
-					report.status.saved_as.get_or_insert(p);
+				if single {
+					self.top(&self.below(&p), report)?;
 				}
 				return Ok(Some(Control::Skip {
 					problem: None,
@@ -1050,6 +1157,7 @@ impl Saver {
 			block: Sha256::new(),
 			in_block: 0,
 			unflushed: 0,
+			sum: None,
 		});
 		// The sender ends a locked one without data.
 		if write && w.locked.is_none() {
@@ -1064,6 +1172,7 @@ impl Saver {
 		let (entry, size) = (c.entry.clone(), c.entry.size);
 		self.fits(size - from)?;
 		let path = self.temp(&entry);
+		self.may_write(&path, 0)?;
 		let open = || -> std::io::Result<File> {
 			// A link put there by somebody else must not be followed.
 			if from == 0 || !std::fs::symlink_metadata(&path)?.is_file() {
@@ -1078,7 +1187,7 @@ impl Saver {
 			f.seek(SeekFrom::Start(from))?;
 			Ok(f)
 		};
-		let file = patient(open).map_err(|e| disk(&e))?;
+		let file = patient(open).map_err(|e| target_error(&e))?;
 		if from == 0 && size > BLOCK {
 			self.journal.start_part(&entry).map_err(|e| disk(&e))?;
 		}
@@ -1171,9 +1280,9 @@ impl Saver {
 		if c.spoiled {
 			return Ok(());
 		}
-		if let Some(f) = &self.config.before_write {
-			f(len as usize).map_err(|e| disk(&e))?;
-		}
+		self.may_fill(len)?;
+		let c = self.current.as_mut().ok_or(Reason::Protocol)?;
+		let old = c.old.as_mut().ok_or(Reason::Protocol)?;
 		let file = c.file.as_mut().ok_or(Reason::Protocol)?;
 		file.write_all(&old.buf).map_err(|e| disk(&e))?;
 		self.block_done(len, sum)
@@ -1194,9 +1303,8 @@ impl Saver {
 		if c.spoiled {
 			return Ok(());
 		}
-		if let Some(f) = &self.config.before_write {
-			f(d.len()).map_err(|e| disk(&e))?;
-		}
+		self.may_fill(len)?;
+		let c = self.current.as_mut().ok_or(Reason::Protocol)?;
 		let file = c.file.as_mut().ok_or(Reason::Protocol)?;
 		file.write_all(d).map_err(|e| disk(&e))?;
 		c.block.update(d);
@@ -1228,6 +1336,7 @@ impl Saver {
 	fn block_done(&mut self, len: u64, sum: &[u8; 32]) -> Result<(), Reason> {
 		let c = self.current.as_mut().ok_or(Reason::Protocol)?;
 		c.unflushed += len;
+		c.sum = Some(*sum);
 		if len == BLOCK && c.at < c.entry.size {
 			let flush = c.unflushed >= FLUSH_EVERY;
 			if let Some(f) = c.file.as_ref().filter(|_| flush) {
@@ -1317,12 +1426,17 @@ impl Saver {
 					let _ = f.set_modified(t);
 				}
 			}
-			self.note(&e, &parent, &plain, &old.path, true)?;
+			// (It may be the file of an earlier break: what was read just now proves little.)
+			self.note(&e, &parent, &plain, &old.path, false, None)?;
 			report.status.files += 1;
 			return Ok(());
 		};
 		drop(c.old);
 		let part = self.temp(&e);
+		let sum = match e.size {
+			0 => Some(Sha256::digest([]).into()),
+			_ => c.sum.filter(|_| e.size <= BLOCK),
+		};
 		let mut flushed = e.size >= FLUSH_FILE;
 		if let Some(t) = time {
 			// Some file systems cannot; the copy is whole all the same.
@@ -1371,6 +1485,7 @@ impl Saver {
 				file.sync_data().map_err(|e| disk(&e))?;
 			}
 			drop(file);
+			self.may_write(&path, 0)?;
 			if let Some(f) = &self.config.before_replace {
 				f(&path).map_err(|e| at_one_place(&e))?;
 			}
@@ -1392,7 +1507,7 @@ impl Saver {
 			};
 			patient(replace).map_err(|e| at_one_place(&e))?;
 			self.names.add(&path);
-			self.note(&e, &parent, &plain, &path, flushed)?;
+			self.note(&e, &parent, &plain, &path, flushed, sum)?;
 			report.status.files += 1;
 			return Ok(());
 		}
@@ -1400,6 +1515,7 @@ impl Saver {
 			file.sync_data().map_err(|e| disk(&e))?;
 		}
 		drop(file);
+		self.may_write(&self.at(&parent).join(&plain), 0)?;
 		// The source changed after this transfer had saved it once: replace our own copy.
 		let ours = self
 			.journal
@@ -1423,7 +1539,7 @@ impl Saver {
 			Some(p) => {
 				rename(&p).map_err(|e| left_out(disk(&e)))?;
 				self.journal
-					.add_file(&e, None, flushed)
+					.add_file(&e, None, flushed, sum.as_ref())
 					.map_err(|e| disk(&e))?;
 				p
 			}
@@ -1436,14 +1552,14 @@ impl Saver {
 					&mut self.numbers,
 					rename,
 				);
-				let here = here.map_err(left_out)?;
+				let here = here.map_err(|e| left_out(disk(&e)))?;
 				let here = self.at(&here);
-				self.note(&e, &parent, &plain, &here, flushed)?;
+				self.note(&e, &parent, &plain, &here, flushed, sum)?;
 				here
 			}
 		};
 		if names.len() == 1 {
-			report.status.saved_as.get_or_insert(here);
+			self.top(&self.below(&here), report)?;
 		}
 		report.status.files += 1;
 		Ok(())
@@ -1457,6 +1573,7 @@ impl Saver {
 		plain: &str,
 		path: &Path,
 		flushed: bool,
+		sum: Option<[u8; 32]>,
 	) -> Result<(), Reason> {
 		let last = path.file_name().map(|n| n.to_string_lossy());
 		let last = last.filter(|n| n != plain).map(|n| {
@@ -1467,7 +1584,7 @@ impl Saver {
 			}
 		});
 		self.journal
-			.add_file(e, last.as_deref(), flushed)
+			.add_file(e, last.as_deref(), flushed, sum.as_ref())
 			.map_err(|e| disk(&e))
 	}
 
@@ -1502,7 +1619,7 @@ mod tests {
 	) -> (End, Vec<Control>, super::super::Status) {
 		let mut config = Config::new(dir.join("state"));
 		let target = dir.join("target");
-		config.accept = Arc::new(move |_| Ok(target.clone()));
+		config.accept = Arc::new(move |_| Ok(target.clone().into()));
 		let last = Arc::new(Mutex::new(None));
 		let l = last.clone();
 		config.on_status = Arc::new(move |s| *l.lock().unwrap() = Some(s));
@@ -1658,7 +1775,7 @@ mod tests {
 			r
 		};
 		let (_, _, s) = feed(&d, &store::new_id(), recs(), |_| {});
-		assert_eq!(s.saved_as, Some(t.join("Game (1)")));
+		assert_eq!(s.saved_as(), Some(&*t.join("Game (1)")));
 		feed(&d, &store::new_id(), recs(), |_| {});
 		assert_eq!(
 			all_files(&t),
@@ -1922,9 +2039,7 @@ mod tests {
 		assert_eq!(s.state, State::Paused(Reason::NoSpace));
 
 		let id = store::new_id();
-		let full = |c: &mut Config| {
-			c.before_write = Some(Arc::new(|_| Err(ErrorKind::StorageFull.into())))
-		};
+		let full = |c: &mut Config| c.before_write = Some(Arc::new(|_| Err(Reason::NoSpace)));
 		let (_, _, s) = feed(&d, &id, file("a", b"hello"), full);
 		assert_eq!(s.state, State::Paused(Reason::NoSpace));
 		assert!(!d.join("target/a").exists());

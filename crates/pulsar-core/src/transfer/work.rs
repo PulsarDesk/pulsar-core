@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, Notify};
 
+use super::store::Progress;
 use super::wire::{Control, Problem, Record, Records};
-use super::{Config, Question, Reason, State, Status, PROBLEMS_KEPT};
+use super::{Config, Question, Reason, State, Status, PROBLEMS_KEPT, SAVED_KEPT};
 
 /// Tells a worker to end, and why.
 #[derive(Default)]
@@ -55,8 +56,7 @@ pub enum End {
 	},
 }
 
-/// A transfer that waits for an answer, on either side. Not part of [`Status`], which the apps
-/// also build themselves.
+/// A transfer that waits for an answer, on either side.
 #[derive(Clone, Debug)]
 pub struct Asked {
 	pub question: Question,
@@ -162,6 +162,8 @@ pub struct Reporter {
 	told: Option<Instant>,
 	/// (time, bytes) for the speed.
 	mark: (Instant, u64),
+	/// When how far a send is was written down.
+	noted: Instant,
 }
 
 impl Reporter {
@@ -172,24 +174,15 @@ impl Reporter {
 				peer: peer.into(),
 				outgoing,
 				name: name.into(),
-				state: State::Waiting,
-				files: 0,
-				bytes: 0,
-				files_total: None,
-				bytes_total: None,
-				bytes_per_s: 0,
-				current: String::new(),
-				problems: Vec::new(),
-				problem_count: 0,
-				links: 0,
-				saved_as: None,
 				confirmed: true,
+				..Status::default()
 			},
 			question: None,
 			modern: true,
 			config,
 			told: None,
 			mark: (Instant::now(), 0),
+			noted: Instant::now(),
 		}
 	}
 
@@ -200,7 +193,7 @@ impl Reporter {
 			} else {
 				self.status.bytes_per_s = 0;
 			}
-			self.status.state = state;
+			(self.status.state, self.status.question) = (state, None);
 			self.tell();
 		}
 	}
@@ -227,7 +220,19 @@ impl Reporter {
 			self.status.bytes_per_s = if old == 0 { v } else { old / 3 * 2 + v / 3 };
 			self.mark = (Instant::now(), self.status.bytes);
 		}
+		if self.status.outgoing && self.noted.elapsed() > Duration::from_secs(15) {
+			self.noted = Instant::now();
+			Progress::save(&self.config.state_dir, &self.status);
+		}
 		self.tell();
+	}
+
+	/// This file or folder at the top of the transfer is here.
+	pub fn saved(&mut self, here: PathBuf) {
+		self.status.saved_count += 1;
+		if self.status.saved.len() < SAVED_KEPT {
+			self.status.saved.push(here);
+		}
 	}
 
 	pub fn problem(&mut self, p: Problem) {
@@ -239,15 +244,15 @@ impl Reporter {
 
 	pub fn finish(&mut self, r: Result<(), Reason>) -> End {
 		if let (Some(question), Err(Reason::Other)) = (self.question.take(), &r) {
-			let s = &self.status;
+			let s = &mut self.status;
 			let (name, outgoing) = (s.name.clone(), s.outgoing);
+			(s.state, s.bytes_per_s, s.question) = (State::Waiting, 0, Some(question.clone()));
 			Asked {
 				question,
 				name,
 				outgoing,
 			}
 			.set(&s.peer, &s.id);
-			(self.status.state, self.status.bytes_per_s) = (State::Waiting, 0);
 			self.tell();
 			return End::Asked { told: self.modern };
 		}
@@ -257,6 +262,9 @@ impl Reporter {
 				End::Done
 			}
 			Err(why) => {
+				if self.status.outgoing && why.resumable() {
+					Progress::save(&self.config.state_dir, &self.status);
+				}
 				self.set(if why.resumable() {
 					State::Paused(why)
 				} else {
@@ -284,6 +292,13 @@ pub struct Place {
 /// Holds the place of a running transfer.
 pub struct Claim(Place);
 
+/// Does this one run, in whatever session, and nobody has told it to stop?
+pub fn running(dir: &Path, peer: &str, id: &str) -> bool {
+	let g = RUNNING.lock().unwrap();
+	g.iter()
+		.any(|(p, stop)| p.dir == dir && p.peer == peer && p.id == id && !stop.on())
+}
+
 /// End what runs with this peer, and wait until it has let go of its files.
 pub fn end_all(dir: &Path, peer: &str) {
 	let end = Instant::now() + Duration::from_secs(5);
@@ -303,6 +318,18 @@ pub fn end_all(dir: &Path, peer: &str) {
 		}
 		std::thread::sleep(Duration::from_millis(10));
 	}
+}
+
+/// Stop it in whatever session it runs. `false`: it does not.
+pub fn stop(dir: &Path, peer: &str, id: &str, why: Reason) -> bool {
+	let g = RUNNING.lock().unwrap();
+	let this = |p: &Place| p.dir == dir && p.peer == peer && p.id == id;
+	let mut any = false;
+	for (_, stop) in g.iter().filter(|(p, s)| this(p) && !s.on()) {
+		stop.stop(why);
+		any = true;
+	}
+	any
 }
 
 impl Claim {

@@ -36,13 +36,28 @@
 //! # fn both(config: &mut Config, files: Transfers, id: &str) {
 //! // Whoever starts copies:
 //! config.existing = Existing::Ask;
-//! config.on_status = std::sync::Arc::new(|s| match s.question() {
+//! config.on_status = std::sync::Arc::new(|s| match &s.question {
 //!     Some(q) if q.answer_here => show(&s.id, &q.folders),
 //!     _ => {} // `Some`: the other device is being asked
 //! });
 //! files.answer(id, Existing::Update); // or `NewCopy`; `files.cancel(id)` for neither
 //! // A host whose guests may update its folders:
 //! config.overwrite = Some(std::sync::Arc::new(|path| !private(path)));
+//! # }
+//! ```
+//!
+//! Something that is not a path (documents picked on Android), or that hides part of itself, goes on
+//! after a restart when it has a key and the app can make it again from that:
+//!
+//! ```no_run
+//! # use pulsar_core::transfer::*;
+//! # use std::sync::Arc;
+//! # fn document(uri: &str) -> Option<Arc<dyn Tree>> { None }
+//! # fn send(config: &mut Config, files: Transfers, uri: &str) {
+//! config.restore = Arc::new(|uri| Some(Source::tree("Holiday", document(uri)?)));
+//! if let Some(tree) = document(uri) {
+//!     files.send(vec![Source::tree("Holiday", tree).key(uri)], "");
+//! }
 //! # }
 //! ```
 
@@ -58,14 +73,20 @@ mod paths;
 mod pipe;
 mod pump;
 mod receiver;
+#[cfg(test)]
+mod resume_tests;
 mod sender;
+mod source;
 mod store;
 #[cfg(test)]
 mod update_tests;
 mod wire;
 mod work;
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 pub use pump::{Peer, Transfers};
+pub use source::{Item, ReadAt, Source, Tree};
 pub use store::{answer, discard, forget_peer, question, stored, sweep, Stored};
 pub use wire::Problem;
 
@@ -107,6 +128,17 @@ pub enum Reason {
 	Changed,
 	/// One file: the target does not take it under this name.
 	BadName,
+	/// The target folder cannot be written to.
+	ReadOnly,
+	/// The target folder is not there.
+	NoFolder,
+	/// The drive the target folder is on is not connected.
+	NoDrive,
+	/// The relay lets only so much through per connection, and the rest is kept for the picture. It
+	/// does not go on by itself in the next connection either: that would go round the limit.
+	RelayLimit,
+	/// The app cannot reach what was sent any more: see [`Config::restore`].
+	SourceLost,
 	/// An id of a later version.
 	#[serde(other)]
 	Other,
@@ -167,7 +199,8 @@ pub struct Question {
 	pub answer_here: bool,
 }
 
-const REASONS: [Reason; 16] = [
+/// New ones go to the end: the place is the code on the wire.
+const REASONS: [Reason; 21] = [
 	Reason::Cancelled,
 	Reason::Paused,
 	Reason::Disconnected,
@@ -184,7 +217,19 @@ const REASONS: [Reason; 16] = [
 	Reason::Unreadable,
 	Reason::Changed,
 	Reason::BadName,
+	Reason::ReadOnly,
+	Reason::NoFolder,
+	Reason::NoDrive,
+	Reason::RelayLimit,
+	Reason::SourceLost,
 ];
+
+/// As the engine itself judges a failed write.
+impl From<std::io::Error> for Reason {
+	fn from(e: std::io::Error) -> Self {
+		receiver::disk(&e)
+	}
+}
 
 impl Reason {
 	pub fn text(self) -> &'static str {
@@ -209,6 +254,13 @@ impl Reason {
 			Reason::Unreadable => "The file could not be read.",
 			Reason::Changed => "The file kept changing while it was copied.",
 			Reason::BadName => "The file name cannot be used on the other device.",
+			Reason::ReadOnly => "The target folder is read-only.",
+			Reason::NoFolder => "The target folder is not there.",
+			Reason::NoDrive => "The drive of the target folder is not connected.",
+			Reason::RelayLimit => {
+				"This connection has used up the data the relay allows for copies. Connect again, then continue."
+			}
+			Reason::SourceLost => "The files cannot be reached any more. Choose them again.",
 			Reason::Other => "The copy stopped.",
 		}
 	}
@@ -235,35 +287,44 @@ impl Reason {
 			self,
 			Paused
 				| Disconnected
-				| NoControl
-				| NoSpace
-				| Busy
-				| DiskError
-				| Corrupt
-				| Unreadable
-				| Other
+				| NoControl | NoSpace
+				| Busy | DiskError
+				| Corrupt | Unreadable
+				| ReadOnly | NoFolder
+				| NoDrive | RelayLimit
+				| SourceLost | Other
+		)
+	}
+
+	/// Did the target fail? Then what was written last may be lost.
+	fn target_failed(self) -> bool {
+		use Reason::*;
+		matches!(
+			self,
+			DiskError | ReadOnly | NoFolder | NoDrive | Corrupt | Other
 		)
 	}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "reason")]
 pub enum State {
 	/// For the other side, for a free place among the running transfers, or for an answer (see
 	/// [`Status::question`]).
+	#[default]
 	Waiting,
 	Running,
 	/// Can go on: by itself after a reconnect ([`Reason::Disconnected`]), otherwise with
 	/// [`Transfers::resume`].
 	Paused(Reason),
-	/// Over, and nothing is kept of it. An old peer that may not send ([`Config::allowed`]) shows
-	/// as `Failed(NoControl)`: it hears nothing from the engine, so the app may want to tell it.
+	/// Over, and nothing is kept of it. A file of an old peer that may not send
+	/// ([`Config::allowed`]) shows as `Failed(NoControl)`; the engine tells the peer.
 	Failed(Reason),
 	Done,
 }
 
 /// A transfer as the app shows it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Status {
 	/// The same on both ends and after a restart.
 	pub id: String,
@@ -273,6 +334,9 @@ pub struct Status {
 	pub name: String,
 	#[serde(flatten)]
 	pub state: State,
+	/// Set while it waits (in [`State::Waiting`]) for an answer to "make a new copy or update the
+	/// existing folder?". Nothing has been written then, and it waits for as long as it takes.
+	pub question: Option<Question>,
 	/// Copied so far, what was there already included.
 	pub files: u64,
 	pub bytes: u64,
@@ -287,69 +351,72 @@ pub struct Status {
 	pub problem_count: u64,
 	/// Symbolic links, which are not copied.
 	pub links: u64,
-	/// Where it is saved (incoming): the first file or folder at the top of the transfer.
-	pub saved_as: Option<PathBuf>,
+	/// Incoming: the folder it is saved in.
+	pub folder: Option<PathBuf>,
+	/// Incoming: where each file and folder at the top of the transfer is, by the name it got: the
+	/// first [`SAVED_KEPT`], and how many there are.
+	pub saved: Vec<PathBuf>,
+	pub saved_count: u64,
 	/// `false` for a file sent to an old peer, which never tells whether it arrived.
 	pub confirmed: bool,
 }
 
 impl Status {
-	/// Set while the transfer waits (in [`State::Waiting`]) for an answer to "make a new copy or
-	/// update the existing folder?". Nothing has been written then, and it waits for as long as it
-	/// takes. The answer is looked up, not part of this value: ask for it when the status comes in.
-	pub fn question(&self) -> Option<Question> {
-		(self.state == State::Waiting)
-			.then(|| work::Asked::get(&self.peer, &self.id))
-			.flatten()
-			.map(|a| a.question)
+	/// The first of [`saved`](Self::saved).
+	pub fn saved_as(&self) -> Option<&Path> {
+		self.saved.first().map(PathBuf::as_path)
 	}
 }
 
 pub const PROBLEMS_KEPT: usize = 50;
+pub const SAVED_KEPT: usize = 10_000;
 
-/// Something to send: a file, or a folder with all it holds.
-#[derive(Clone)]
-pub struct Source {
-	path: PathBuf,
-	name: Option<String>,
-	filter: Option<Filter>,
+/// Where an incoming transfer is saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+	pub folder: PathBuf,
+	/// Whatever the app wants to know again when the transfer goes on (which drive the folder is
+	/// on, say). It is kept with the transfer, and never leaves this device.
+	#[serde(default)]
+	pub note: String,
 }
 
-type Filter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
-
-impl Source {
-	pub fn path(path: impl Into<PathBuf>) -> Self {
+impl From<PathBuf> for Target {
+	fn from(folder: PathBuf) -> Self {
 		Self {
-			path: path.into(),
-			name: None,
-			filter: None,
+			folder,
+			note: String::new(),
 		}
 	}
-
-	/// The name it gets over there, for a path that does not say it (`/proc/self/fd/7`).
-	pub fn named(mut self, name: impl Into<String>) -> Self {
-		self.name = Some(name.into());
-		self
-	}
-
-	/// Leave out what this refuses, whole folders included.
-	pub fn filter(mut self, keep: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
-		self.filter = Some(Arc::new(keep));
-		self
-	}
 }
 
-/// An incoming transfer, before anything is written. Everything in it comes from the peer.
-#[derive(Clone, Debug)]
+/// An incoming transfer, before anything is written. `name`, `folder` and `dest` come from the peer.
+#[derive(Clone, Debug, Default)]
 pub struct Offer {
+	/// As in [`Status`].
+	pub id: String,
+	pub peer: String,
 	/// We asked for it ([`Transfers::fetch`]).
 	pub requested: bool,
+	/// It was paused, or the connection or the app ended, and part of it is there.
+	pub going_on: bool,
+	/// What [`Config::accept`] said when it began, or the folder given to [`Transfers::fetch`].
+	pub target: Option<Target>,
 	/// Already made safe for display and as a file name.
 	pub name: String,
 	pub folder: bool,
 	/// The folder the sender would like ("" = it does not care). Resolve it like any path a guest
 	/// names; never join it to something unchecked.
 	pub dest: String,
+}
+
+impl Offer {
+	/// Where it already goes or was fetched to, else into `folder`.
+	pub fn target_or(&self, folder: &Path) -> Target {
+		self.target
+			.clone()
+			.unwrap_or_else(|| folder.to_path_buf().into())
+	}
 }
 
 /// See [`Config::resolve`].
@@ -360,16 +427,38 @@ pub type FreeSpace = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 /// See [`Config::overwrite`].
 pub type Overwrite = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
-/// `Ok`: the folder to save into (created if missing).
-pub type Accept = Arc<dyn Fn(&Offer) -> Result<PathBuf, Reason> + Send + Sync>;
+/// See [`Config::accept`].
+pub type Accept = Arc<dyn Fn(&Offer) -> Result<Target, Reason> + Send + Sync>;
 
 /// Takes only what [`Transfers::fetch`] asked for; that is saved where the call said.
 pub fn accept_requested() -> Accept {
-	Arc::new(|_| Err(Reason::Refused))
+	Arc::new(|o| match &o.target {
+		Some(t) if o.requested => Ok(t.clone()),
+		_ => Err(Reason::Refused),
+	})
 }
 
+/// Something is about to be written to a target folder.
+#[derive(Clone, Copy, Debug)]
+pub struct Write<'a> {
+	/// The transfer, as in [`Status`].
+	pub id: &'a str,
+	pub peer: &'a str,
+	pub target: &'a Target,
+	/// The file or folder that is made, filled or renamed. A file has a hidden name of the engine
+	/// until it is complete.
+	pub path: &'a Path,
+	/// Bytes; 0: only the name changes.
+	pub len: u64,
+}
+
+/// See [`Config::before_write`].
+pub type BeforeWrite = Arc<dyn Fn(&Write<'_>) -> Result<(), Reason> + Send + Sync>;
+/// See [`Config::restore`].
+pub type Restore = Arc<dyn Fn(&str) -> Option<Source> + Send + Sync>;
+
 /// What the app decides. The callbacks run on threads of the engine and may block briefly, except
-/// `allowed`, which is asked many times a second.
+/// `allowed` and `before_write`, which are asked many times a second.
 #[derive(Clone)]
 pub struct Config {
 	/// A private folder of the app for what is needed to go on after a restart. One for each role
@@ -379,9 +468,25 @@ pub struct Config {
 	/// Host: has this guest control, and is it still paired / connected with it? `false` stops
 	/// everything at once. Client: leave it `true`.
 	pub allowed: Arc<dyn Fn() -> bool + Send + Sync>,
-	/// Where an incoming transfer goes. Not asked for a requested one, nor for one that goes on.
-	/// Default: refuse.
+	/// Where an incoming transfer goes: a folder, created if missing. Asked each time one starts,
+	/// also for one that goes on ([`Offer::going_on`]) or was requested: then `Offer::target` says
+	/// what was agreed, and returning that keeps it. When it goes on, a folder that is not there is
+	/// not made again ([`Reason::NoFolder`]); another folder than before starts it from the
+	/// beginning there, and what is complete in the old one stays.
+	///
+	/// `Err`: the other side is told why. After [`Reason::NoDrive`], [`Reason::NoFolder`],
+	/// [`Reason::ReadOnly`] and [`Reason::NoSpace`] it can go on later; [`Reason::Refused`] ends it.
+	/// Default: [`accept_requested`].
 	pub accept: Accept,
+	/// Asked before each write to a target folder, with at most 4 MiB: is the drive still there,
+	/// and is it the same one? A mount point stays behind as an ordinary folder when its drive is
+	/// pulled out. `Err` stops the transfer with that reason, as in [`accept`](Self::accept). Also
+	/// asked after a write failed, for the better reason. Default: `None`.
+	pub before_write: Option<BeforeWrite>,
+	/// Makes a source again from its [`key`](Source::key) after a restart of the app. `None`
+	/// result: not now; the transfer waits with [`Reason::SourceLost`] and asks again on
+	/// [`Transfers::resume`] and in the next session. Default: `None` for all.
+	pub restore: Restore,
 	/// What the peer gets for a path it asks for; `None` = nothing there for it. Default: nothing.
 	pub resolve: Resolve,
 	/// About four times a second per running transfer, and at every change of [`State`].
@@ -402,9 +507,6 @@ pub struct Config {
 	/// `None` (default): the peer gets a new copy each time and is not asked. A folder this device
 	/// fetches is updated without it; where it is set, it is asked then too.
 	pub overwrite: Option<Overwrite>,
-	/// Tests: called with the length before each write to the target.
-	#[doc(hidden)]
-	pub before_write: Option<Arc<dyn Fn(usize) -> std::io::Result<()> + Send + Sync>>,
 	/// Tests: called before an existing file is replaced.
 	#[doc(hidden)]
 	#[allow(clippy::type_complexity)]
@@ -423,6 +525,7 @@ impl Config {
 			parallel: 3,
 			file_mode: None,
 			before_write: None,
+			restore: Arc::new(|_| None),
 			existing: Existing::default(),
 			overwrite: None,
 			before_replace: None,
@@ -473,9 +576,16 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 		};
 		(ok != 0).then_some(free)
 	};
-	// It takes no path of 260 characters or more: then a folder above it, on the same disk.
+	// A long path only in the form that is not parsed, without `..` and `/` ...
 	let long = |d: &Path| d.as_os_str().encode_wide().count() >= 240;
-	ask(dir).or_else(|| ask(dir.ancestors().find(|d| !long(d)).filter(|_| long(dir))?))
+	if !long(dir) {
+		return ask(dir);
+	}
+	std::fs::canonicalize(dir)
+		.ok()
+		.and_then(|d| ask(&d))
+		// ... which not every file system knows: then a folder above it, most likely on the same disk.
+		.or_else(|| ask(dir.ancestors().find(|d| !long(d))?))
 }
 
 #[cfg(test)]

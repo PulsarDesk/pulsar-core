@@ -54,6 +54,12 @@ pub enum Frame<'a> {
 	ResetAck {
 		pipe: u32,
 	},
+	/// Of a session through a relay that drops everything after so many bytes: `total` as this side
+	/// was told (0 = not told), and what this side has `sent` to the relay so far.
+	Relay {
+		total: u64,
+		sent: u64,
+	},
 }
 
 impl Frame<'_> {
@@ -111,6 +117,11 @@ impl Frame<'_> {
 				v.push(5);
 				v.extend_from_slice(&pipe.to_be_bytes());
 			}
+			Frame::Relay { total, sent } => {
+				v.push(6);
+				v.extend_from_slice(&total.to_be_bytes());
+				v.extend_from_slice(&sent.to_be_bytes());
+			}
 		}
 		v
 	}
@@ -148,6 +159,10 @@ impl Frame<'_> {
 				code: r.u8()?,
 			},
 			5 => Frame::ResetAck { pipe: r.u32()? },
+			6 => Frame::Relay {
+				total: r.u64()?,
+				sent: r.u64()?,
+			},
 			_ => return None,
 		})
 	}
@@ -189,7 +204,8 @@ pub struct Entry {
 	pub dir: bool,
 	#[serde(default)]
 	pub size: u64,
-	/// Last change, milliseconds since 1970 (0 = unknown).
+	/// Last change, milliseconds since 1970 (0 = unknown). -1: unknown, and it may have changed
+	/// since it was offered before, so all of it is sent.
 	#[serde(default)]
 	pub mtime: i64,
 	/// May be run (Unix).
