@@ -321,3 +321,45 @@ fn an_apps_own_files_are_sent_and_go_on() {
 	assert_eq!(x.r.problems[0].reason, Reason::Changed);
 	assert!(!r.dst("a.txt").exists());
 }
+
+/// An app's files with a name of any length, and reads that are interrupted for ever.
+#[test]
+fn an_app_that_misbehaves_hangs_nothing() {
+	struct Odd;
+	impl ReadAt for Odd {
+		fn read_at(&mut self, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
+			Err(std::io::ErrorKind::Interrupted.into())
+		}
+	}
+	impl Tree for Odd {
+		fn item(&self, id: &str) -> std::io::Result<Item> {
+			let folder = id.is_empty();
+			let (id, size) = (id.into(), if id == "bad" { 5 } else { 0 });
+			let name = format!("{id}{}", "n".repeat(100_000));
+			Ok(Item {
+				id,
+				name,
+				folder,
+				size,
+				modified: 5,
+			})
+		}
+		fn list(&self, _: &str) -> std::io::Result<Vec<Item>> {
+			["bad", "good"].iter().map(|i| self.item(i)).collect()
+		}
+		fn open(&self, id: &str) -> std::io::Result<Box<dyn ReadAt>> {
+			match id {
+				"bad" => Ok(Box::new(Odd)),
+				_ => Ok(Box::new(Doc(Vec::new()))),
+			}
+		}
+	}
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let r = Rig::new("re-odd");
+		let x = r.run_from(vec![Source::tree("Odd", Arc::new(Odd))], Existing::NewCopy);
+		let _ = tx.send((x.rx, x.r.problem_count, tree(&r.dst("Odd")).len()));
+	});
+	let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+	assert_eq!(got, Ok((End::Done, 1, 1)));
+}

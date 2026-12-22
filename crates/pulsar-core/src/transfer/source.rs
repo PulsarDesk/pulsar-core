@@ -238,7 +238,8 @@ impl Place {
 				let one = |i: Item| {
 					let name = match &i.name.replace(['/', '\0'], "_")[..] {
 						n @ ("" | "." | "..") => format!("_{n}"),
-						n => n.to_string(),
+						// (No longer than the other side keeps: a record has its limit.)
+						n => super::paths::shorten(n),
 					};
 					let mut unique = name.clone();
 					let mut n = 1;
@@ -333,7 +334,19 @@ impl Read for Opened {
 		match self {
 			Opened::File(f) => f.read(buf),
 			Opened::Item(r, _, at) => {
-				let n = r.read_at(*at, buf)?;
+				let mut read = || r.read_at(*at, buf);
+				// Whoever reads tries again when interrupted, and an app may say that for ever.
+				let mut n = read();
+				for _ in 0..100 {
+					match &n {
+						Err(e) if e.kind() == ErrorKind::Interrupted => n = read(),
+						_ => break,
+					}
+				}
+				let n = n.map_err(|e| match e.kind() {
+					ErrorKind::Interrupted => ErrorKind::TimedOut.into(),
+					_ => e,
+				})?;
 				if n > buf.len() {
 					return Err(Error::from(ErrorKind::InvalidData));
 				}

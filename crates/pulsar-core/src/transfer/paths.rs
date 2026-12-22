@@ -79,7 +79,7 @@ fn is_device(name: &str) -> bool {
 }
 
 /// A long name keeps its start and its extension; a checksum keeps two such names apart.
-fn shorten(name: &str) -> String {
+pub fn shorten(name: &str) -> String {
 	if name.len() <= NAME_MAX {
 		return name.into();
 	}
