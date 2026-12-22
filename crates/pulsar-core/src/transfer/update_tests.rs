@@ -866,3 +866,269 @@ fn several_sources_at_once() {
 		["Game/", "Game/a", "Mods/", "Mods/m", "Mods/n", "New/", "New/x", "save", "save (1)"]
 	);
 }
+
+/// A receiver that is fed by hand, to do things between two records.
+struct Live {
+	input: std_mpsc::Sender<Vec<u8>>,
+	out: tokio::sync::mpsc::Receiver<Vec<u8>>,
+	last: Arc<Mutex<Option<Status>>>,
+	thread: std::thread::JoinHandle<End>,
+}
+
+impl Live {
+	/// An update of `Game` in the rig's target.
+	fn new(r: &Rig, now: i64) -> Self {
+		let mut config = r.config.clone();
+		let last = Arc::new(Mutex::new(None));
+		let l = last.clone();
+		config.on_status = Arc::new(move |s| *l.lock().unwrap() = Some(s));
+		let (out, taken) = tokio::sync::mpsc::channel(10_000);
+		let (input, input_rx) = std_mpsc::channel();
+		let port = Port {
+			out,
+			input: input_rx,
+			used: Arc::default(),
+			wake: Arc::default(),
+			stop: Arc::default(),
+			records: Records::default(),
+		};
+		let inc = Incoming {
+			peer: "aa".into(),
+			id: r.id.clone(),
+			name: "Game".into(),
+			dest: String::new(),
+			folder: true,
+			into: None,
+			wanted: None,
+			existing: Some(Existing::Update),
+			modern: true,
+			folders: vec!["Game".into()],
+			now,
+		};
+		Self {
+			input,
+			out: taken,
+			last,
+			thread: std::thread::spawn(move || receiver::run(port, inc, config)),
+		}
+	}
+
+	fn send(&self, r: Record) {
+		self.input.send(r.encode()).unwrap();
+	}
+
+	fn control(&self, c: Control) {
+		self.send(Record::Control(c));
+	}
+
+	/// The next answer that is not about the progress.
+	fn answer(&mut self) -> Option<Control> {
+		loop {
+			let mut r = Records::default();
+			r.push(&self.out.blocking_recv()?);
+			match r.next().unwrap() {
+				Some(Record::Control(Control::Progress { .. })) => {}
+				Some(Record::Control(c)) => return Some(c),
+				r => panic!("{r:?}"),
+			}
+		}
+	}
+
+	fn finish(self) -> (End, Status) {
+		self.control(Control::Finish { links: 0 });
+		drop(self.input);
+		let end = self.thread.join().unwrap();
+		let s = self.last.lock().unwrap().take().unwrap();
+		(end, s)
+	}
+}
+
+fn entry(path: &str, size: usize, mtime: i64) -> Control {
+	Control::Entry(wire::Entry {
+		path: path.into(),
+		size: size as u64,
+		mtime,
+		..wire::Entry::default()
+	})
+}
+
+/// The target is written to after it was compared. It must not get the source's time: from then
+/// on it would pass for the same file.
+#[test]
+fn a_file_written_to_after_the_comparison_is_not_the_same() {
+	for (size, same_bytes) in [(1000, false), (9 * MIB, false), (9 * MIB, true)] {
+		let r = Rig::new("up-late");
+		let data = noise(size, 1);
+		put(&r.dst("Game/a"), &data);
+		let mut l = Live::new(&r, 0);
+		assert_eq!(l.answer(), Some(Control::Accept { update: true }));
+		l.control(entry("Game/a", size, 1_000_000_000_000));
+		let small = size as u64 <= BLOCK;
+		assert!(matches!(l.answer(), Some(Control::Want { old, .. }) if old == size as u64));
+		l.control(Control::Begin {
+			from: 0,
+			compare: 1,
+		});
+		let blocks = (size as u64).div_ceil(BLOCK);
+		for _ in 0..blocks {
+			if !small {
+				assert!(matches!(l.answer(), Some(Control::Sum { of: 1, .. })));
+			}
+		}
+		std::thread::sleep(Duration::from_millis(30));
+		let mut mine = data.clone();
+		if !same_bytes {
+			mine[10] ^= 1;
+		}
+		put(&r.dst("Game/a"), &mine);
+		for _ in 0..blocks {
+			l.control(Control::Same {});
+		}
+		l.control(Control::End {
+			ok: true,
+			differs: false,
+		});
+		let (end, s) = l.finish();
+		assert_eq!(end, End::Done);
+		assert!(get(&r.dst("Game/a")) == mine);
+		if same_bytes {
+			assert_eq!((s.files, problems(&s)), (1, vec![]));
+		} else {
+			assert_eq!(problems(&s), [("Game/a", Reason::Changed, None)]);
+			assert_ne!(time(&r.dst("Game/a")), 1_000_000_000_000);
+		}
+	}
+}
+
+/// What this transfer saved may be another file when it goes on: somebody wrote to it, or the
+/// machine lost power and the old file is back.
+#[test]
+fn a_file_saved_before_the_break_is_looked_at_again() {
+	let mut r = Rig::new("up-trust");
+	put(&r.src("Game/a"), &noise(1000, 1));
+	put(&r.src("Game/b"), &noise(9 * MIB, 2));
+	put(&r.dst("Game/a"), &noise(1000, 3));
+	r.cut = Some(5 * MIB as u64);
+	r.run(Existing::Update);
+	assert!(get(&r.dst("Game/a")) == noise(1000, 1), "saved");
+	put(&r.dst("Game/a"), &noise(1000, 3));
+	r.cut = None;
+	r.update();
+	assert!(get(&r.dst("Game/a")) == noise(1000, 1));
+}
+
+/// Times from a hostile sender.
+#[test]
+fn absurd_times_are_harmless() {
+	let r = Rig::new("up-times");
+	put(&r.dst("Game/a"), b"mine");
+	let mut l = Live::new(&r, 1);
+	assert_eq!(l.answer(), Some(Control::Accept { update: true }));
+	let here = time(&r.dst("Game/a"));
+	for (mtime, changed) in [(i64::MIN, 0), (here, i64::MAX), (i64::MAX, i64::MIN)] {
+		l.control(Control::Entry(wire::Entry {
+			path: "Game/a".into(),
+			size: 4,
+			mtime,
+			changed,
+			..wire::Entry::default()
+		}));
+		assert!(matches!(l.answer(), Some(Control::Want { .. })), "{mtime}");
+	}
+}
+
+/// A peer that names one folder thousands of times does not fill the memory or the prompt.
+#[test]
+fn a_folder_is_asked_about_once() {
+	let r = Rig::new("up-dup");
+	put(&r.dst("Game/a"), b"mine");
+	let port = {
+		let (out, _keep) = tokio::sync::mpsc::channel(8);
+		let (input, input_rx) = std_mpsc::channel();
+		drop(input);
+		Port {
+			out,
+			input: input_rx,
+			used: Arc::default(),
+			wake: Arc::default(),
+			stop: Arc::default(),
+			records: Records::default(),
+		}
+	};
+	let inc = Incoming {
+		peer: "aa".into(),
+		id: r.id.clone(),
+		name: "Game".into(),
+		dest: String::new(),
+		folder: true,
+		into: Some(r.dir.join("target")),
+		wanted: Some("Game".into()),
+		existing: Some(Existing::Ask),
+		modern: true,
+		folders: vec!["Game".into(); 5000],
+		now: 0,
+	};
+	let end = receiver::run(port, inc, r.config.clone());
+	assert!(matches!(end, End::Asked { .. }), "{end:?}");
+	let q = work::Asked::take("aa", &r.id).unwrap().question;
+	assert_eq!(q.folders, ["Game"]);
+}
+
+/// Something takes a file's place in the last moment: it is not replaced unseen.
+#[cfg(unix)]
+#[test]
+fn what_appears_in_the_last_moment_stays() {
+	for link in [true, false] {
+		let mut r = Rig::new("up-moment");
+		put(&r.src("Game/a"), b"theirs");
+		put(&r.dst("Game/keep"), b"");
+		let out = r.dir.join("outside");
+		put(&out, b"outside");
+		r.config.before_replace = Some(Arc::new(move |p| {
+			if link {
+				std::os::unix::fs::symlink(&out, p)
+			} else {
+				std::fs::write(p, b"mine")
+			}
+		}));
+		let x = r.update();
+		let way = Some(Obstacle::InTheWay);
+		assert_eq!(problems(&x.r), [("Game/a", Reason::DiskError, way)]);
+		let m = std::fs::symlink_metadata(r.dst("Game/a")).unwrap();
+		assert_eq!(m.is_symlink(), link);
+		assert_eq!(
+			get(&r.dst("Game/a")),
+			if link { &b"outside"[..] } else { b"mine" }
+		);
+	}
+}
+
+/// Two devices update one folder at the same time: whole files of one or the other, and nobody is
+/// told about obstacles that are none.
+#[test]
+fn two_updates_of_one_folder() {
+	let a = Rig::new("up-two-a");
+	let mut b = Rig::new("up-two-b");
+	let target = a.dir.join("target");
+	b.config.accept = Arc::new(move |_| Ok(target.clone()));
+	put(&a.dst("Game/mine"), b"mine");
+	for i in 0..300 {
+		for (r, seed) in [(&a, 1), (&b, 2)] {
+			put(&r.src(&format!("Game/d{i}/x")), &noise(3000 + i, seed));
+		}
+	}
+	let (x, y) = std::thread::scope(|s| {
+		let x = s.spawn(|| a.run(Existing::Update));
+		let y = b.run(Existing::Update);
+		(x.join().unwrap(), y)
+	});
+	for r in [&x, &y] {
+		assert_eq!((r.tx, r.rx), (End::Done, End::Done));
+		assert_eq!((problems(&r.r), r.r.files), (vec![], 300));
+	}
+	for i in 0..300 {
+		let got = get(&a.dst(&format!("Game/d{i}/x")));
+		assert!([1, 2].iter().any(|s| got == noise(3000 + i, *s)), "{i}");
+	}
+	assert_eq!(get(&a.dst("Game/mine")), b"mine");
+}

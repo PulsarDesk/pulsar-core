@@ -4,7 +4,7 @@
 //! "The same" is decided in two steps, see `docs/agents/file-transfer.md`: size and times first,
 //! which cost nothing, and the content's checksums where those leave a doubt.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -73,6 +73,35 @@ pub fn placed(path: &Path, m: &Metadata) -> i64 {
 	change_time(path, m).max(ms(m.created()))
 }
 
+/// A file as it was seen. Another value: it may have been written to, or replaced, since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+	size: u64,
+	modified: Option<SystemTime>,
+	changed: i64,
+	/// Which file it is (Unix).
+	file: (u64, u64),
+}
+
+impl Seen {
+	/// `m`: of `path` itself, not of what a link leads to.
+	pub fn new(path: &Path, m: &Metadata) -> Self {
+		#[cfg(unix)]
+		let file = {
+			use std::os::unix::fs::MetadataExt;
+			(m.dev(), m.ino())
+		};
+		#[cfg(not(unix))]
+		let file = (0, 0);
+		Self {
+			size: m.len(),
+			modified: m.modified().ok(),
+			changed: change_time(path, m),
+			file,
+		}
+	}
+}
+
 /// How coarse the file system of `dir` keeps times, in milliseconds: 1 where it keeps them all,
 /// 10 on exFAT, 2000 on FAT.
 pub fn time_step(dir: &Path) -> i64 {
@@ -139,6 +168,11 @@ pub struct Names {
 	/// Folder: lower-case name -> names.
 	dirs: HashMap<PathBuf, HashMap<String, Vec<String>>>,
 	count: usize,
+	/// Folders that answered to a name in another case. There the list need not be read again for
+	/// each such name, which would take hours for a folder of tens of thousands.
+	ignore_case: HashSet<PathBuf>,
+	#[cfg(test)]
+	reads: usize,
 }
 
 impl Names {
@@ -148,8 +182,15 @@ impl Names {
 			let v = names.get(&name.to_lowercase())?;
 			v.iter().any(|n| n == name).then(|| name.to_string())
 		};
-		if let Some(n) = self.dirs.get(dir).and_then(|d| find(d, name)) {
-			return Some(n);
+		if let Some(d) = self.dirs.get(dir) {
+			if let Some(n) = find(d, name) {
+				return Some(n);
+			}
+			if self.ignore_case.contains(dir) {
+				if let Some([one]) = d.get(&name.to_lowercase()).map(Vec::as_slice) {
+					return Some(one.clone());
+				}
+			}
 		}
 		self.read(dir);
 		let names = self.dirs.get(dir)?;
@@ -157,6 +198,10 @@ impl Names {
 			return Some(n);
 		}
 		if let Some([one]) = names.get(&name.to_lowercase()).map(Vec::as_slice) {
+			// It is there, and the list just read does not have it: the case does not count.
+			if std::fs::symlink_metadata(dir.join(name)).is_ok() {
+				self.ignore_case.insert(dir.into());
+			}
 			return Some(one.clone());
 		}
 		// Letters that fold in another way, or accents written differently (macOS). A short name
@@ -184,6 +229,13 @@ impl Names {
 	}
 
 	fn read(&mut self, dir: &Path) {
+		#[cfg(test)]
+		{
+			self.reads += 1;
+		}
+		if let Some(old) = self.dirs.remove(dir) {
+			self.count -= old.values().map(Vec::len).sum::<usize>();
+		}
 		if self.count > NAMES_MAX {
 			(self.dirs, self.count) = (HashMap::new(), 0);
 		}
@@ -231,6 +283,24 @@ mod tests {
 		assert_eq!(n.real(&d, "DATA~1.PAK"), None);
 		std::fs::write(d.join("new"), b"").unwrap();
 		assert_eq!(n.real(&d, "new").unwrap(), "new", "read again");
+	}
+
+	/// Run it with `TMPDIR` on a disk that ignores case to see it work.
+	#[test]
+	fn many_names_in_another_case_do_not_read_the_folder_each_time() {
+		let d = test_dir("ex-case");
+		for i in 0..200 {
+			std::fs::write(d.join(format!("Data{i}")), b"").unwrap();
+		}
+		if !d.join("DATA0").exists() {
+			return;
+		}
+		let mut n = Names::default();
+		for i in 0..200 {
+			let got = n.real(&d, &format!("DATA{i}"));
+			assert_eq!(got.unwrap(), format!("Data{i}"));
+		}
+		assert!(n.reads <= 2, "{}", n.reads);
 	}
 
 	#[test]

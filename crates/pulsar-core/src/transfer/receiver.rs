@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use super::existing::{self, Names};
+use super::existing::{self, Names, Seen};
 use super::paths::{self, Rules};
 use super::store::{self, Head, Record as Journal};
 use super::wire::{Control, Entry, Problem, Record, BLOCK};
@@ -117,7 +117,11 @@ fn receive(
 				folders.retain(|f| local(f) == asked.to_lowercase());
 			}
 			if mode != Existing::NewCopy {
-				folders.retain(|f| can_update(&root, f, &config));
+				let (rules, mut names) = (paths::probe(&root), Names::default());
+				let mut seen = HashSet::new();
+				folders.retain(|f| {
+					seen.insert(f.clone()) && can_update(&root, f, rules, &mut names, &config)
+				});
 			}
 			if mode == Existing::Ask && !folders.is_empty() {
 				report.question = Some(Question {
@@ -167,7 +171,7 @@ fn receive(
 
 /// Is there a real folder of this name that may be updated? Anything else there (a file, a link)
 /// makes the copy a new one.
-fn can_update(root: &Path, folder: &str, config: &Config) -> bool {
+fn can_update(root: &Path, folder: &str, rules: Rules, names: &mut Names, config: &Config) -> bool {
 	let Some([name]) = paths::split(folder)
 		.as_deref()
 		.map(<[&str; 1]>::try_from)
@@ -175,9 +179,9 @@ fn can_update(root: &Path, folder: &str, config: &Config) -> bool {
 	else {
 		return false;
 	};
-	let name = paths::local_name(name, paths::probe(root));
+	let name = paths::local_name(name, rules);
 	let is_dir = std::fs::symlink_metadata(root.join(&name)).is_ok_and(|m| m.is_dir());
-	let real = is_dir.then(|| Names::default().real(root, &name)).flatten();
+	let real = is_dir.then(|| names.real(root, &name)).flatten();
 	real.is_some_and(|n| {
 		config
 			.overwrite
@@ -260,8 +264,17 @@ enum Compared {
 /// What an update found in a file's place.
 enum Found {
 	Same,
-	/// See [`Wanted`].
-	Compare((PathBuf, u64, Option<[u8; 32]>), Option<Obstacle>),
+	Compare(Theirs, Option<Obstacle>),
+}
+
+/// The file here that an offered one is compared with.
+struct Theirs {
+	path: PathBuf,
+	size: u64,
+	/// Its checksum if it is a small one.
+	sum: Option<[u8; 32]>,
+	/// As it was before anything of it was read.
+	seen: Seen,
 }
 
 /// A wanted file, in the order they come.
@@ -269,8 +282,8 @@ struct Wanted {
 	entry: Entry,
 	/// Where it may start.
 	from: u64,
-	/// To compare: the file here, its size, and its checksum if it is a small one.
-	old: Option<(PathBuf, u64, Option<[u8; 32]>)>,
+	/// To compare with.
+	old: Option<Theirs>,
 	/// It cannot be replaced; only compared.
 	locked: Option<Obstacle>,
 }
@@ -279,6 +292,7 @@ struct Wanted {
 struct Old {
 	path: PathBuf,
 	size: u64,
+	seen: Seen,
 	file: Option<File>,
 	/// The number of this comparison, see [`Control::Begin`].
 	id: u32,
@@ -297,6 +311,34 @@ impl Old {
 			self.file = File::open(&self.path).ok();
 		}
 		existing::sum(self.file.as_mut()?, at, len, &mut self.buf).ok()
+	}
+
+	/// All its blocks were the same: are they still? A program may have written to it since, or
+	/// another transfer replaced it. With the source's time on it nobody would ever notice.
+	fn still_same(&mut self, port: &Port) -> Result<bool, Reason> {
+		for _ in 0..3 {
+			let now = match std::fs::symlink_metadata(&self.path) {
+				Ok(m) if m.is_file() && m.len() == self.size => Seen::new(&self.path, &m),
+				_ => return Ok(false),
+			};
+			if now == self.seen {
+				return Ok(true);
+			}
+			// Perhaps only its time or its permissions.
+			(self.seen, self.file) = (now, None);
+			let mut at = 0;
+			for i in 0..self.same.len() {
+				if port.stop.on() {
+					return Err(port.stop.why());
+				}
+				let len = BLOCK.min(self.size - at);
+				if self.sum(at, len) != Some(self.same[i]) {
+					return Ok(false);
+				}
+				at += len;
+			}
+		}
+		Ok(false)
 	}
 }
 
@@ -551,22 +593,41 @@ impl Saver {
 	/// The folder of this name in an update: the one that is there, or a new one.
 	/// `top`: what it was offered as, at the top of the transfer.
 	fn update_dir(&mut self, parent: &str, name: &str, top: Option<&str>) -> Result<String, Fail> {
+		for _ in 0..3 {
+			if let Some(h) = self.try_dir(parent, name, top)? {
+				return Ok(h);
+			}
+		}
+		Err(IN_THE_WAY)
+	}
+
+	/// `None`: something took the place just now, look again.
+	fn try_dir(
+		&mut self,
+		parent: &str,
+		name: &str,
+		top: Option<&str>,
+	) -> Result<Option<String>, Fail> {
 		// Only what the question or the offer named is agreed to.
 		let agreed = top.is_none_or(|t| self.journal.head.update.iter().any(|u| u == t));
 		match self.look(parent, name) {
-			Spot::Dir(_) if !agreed => Ok(self.new_dir(parent, name)?),
-			Spot::Dir(h) if self.may_dir(&h) => Ok(h),
+			Spot::Dir(_) if !agreed => Ok(Some(self.new_dir(parent, name)?)),
+			Spot::Dir(h) if self.may_dir(&h) => Ok(Some(h)),
 			Spot::Free(h) if self.may_dir(&h) => {
 				let path = self.at(&h);
-				std::fs::create_dir(&path).map_err(|e| at_one_place(&e))?;
+				match std::fs::create_dir(&path) {
+					// Another transfer that updates the same folder, most likely.
+					Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
+					r => r.map_err(|e| at_one_place(&e))?,
+				}
 				self.names.add(&path);
-				Ok(h)
+				Ok(Some(h))
 			}
 			// What the user picked goes beside what cannot be updated, as in a new copy.
 			_ if top.is_some() => {
 				let h = self.new_dir(parent, name)?;
 				self.names.add(&self.at(&h));
-				Ok(h)
+				Ok(Some(h))
 			}
 			Spot::Dir(_) | Spot::Free(_) => Err(Fail::Leave(Reason::Refused, None)),
 			_ => Err(IN_THE_WAY),
@@ -655,9 +716,13 @@ impl Saver {
 
 	/// The same last change: the offered time, or what the file system here makes of it.
 	fn same_time(&self, e: &Entry, m: &Metadata) -> bool {
+		// Whatever the peer says, no overflow.
+		if e.mtime <= 0 {
+			return false;
+		}
 		let here = existing::mtime(m);
 		let off = (here - e.mtime).abs();
-		e.mtime > 0 && (off == 0 || off < self.step && here % self.step == 0)
+		off == 0 || off < self.step && here % self.step == 0
 	}
 
 	/// Is the file here the offered one? Decided by size and times, which cost nothing.
@@ -668,11 +733,12 @@ impl Saver {
 		if e.size == 0 {
 			return Compared::Same;
 		}
-		match self.journal.saved.get(&store::path_hash(&e.path)) {
-			// This transfer saved it. (Another size: it did, but the machine may have lost power.)
-			Some(s) if *s == (store::signature(e), e.size) => return Compared::Same,
-			Some((0, u64::MAX)) => return Compared::Unsure,
-			_ => {}
+		// This transfer saved it, but the machine may have lost power. That it was saved is no proof
+		// of what is there now: a power cut can bring the old file back, and somebody may have
+		// written to it while the transfer was paused.
+		let saved = self.journal.saved.get(&store::path_hash(&e.path));
+		if saved.is_some_and(|s| s.0 == 0) {
+			return Compared::Unsure;
 		}
 		// A coarse clock proves less; then the sender's other time has to help.
 		let known = e.changed > 0;
@@ -681,7 +747,7 @@ impl Saver {
 		}
 		// Changed after it was copied, though the time says it is old: some program put that back.
 		let placed = existing::placed(&self.at(here), m);
-		if known && placed > 0 && e.changed + self.clock > placed {
+		if known && placed > 0 && e.changed.saturating_add(self.clock) > placed {
 			return Compared::Unsure;
 		}
 		Compared::Same
@@ -809,6 +875,13 @@ impl Saver {
 			same = Compared::Different;
 		}
 		let path = self.at(&here);
+		let theirs = |path: &Path, sum| Theirs {
+			size: m.len(),
+			seen: Seen::new(path, &m),
+			path: PathBuf::from(path),
+			sum,
+		};
+		let mut old = theirs(&path, None);
 		let locked = existing::locked(&path, &m);
 		let small = e.size <= BLOCK;
 		if same == Compared::Different {
@@ -818,29 +891,23 @@ impl Saver {
 			if small || !self.modern || m.len() == 0 {
 				return Ok(None);
 			}
-			return Ok(Some(Found::Compare((path, m.len(), None), None)));
+			return Ok(Some(Found::Compare(old, None)));
 		}
-		let mut sum = None;
 		if small {
 			report.status.current.clone_from(&e.path);
 			let read = File::open(&path)
 				.and_then(|mut f| existing::sum(&mut f, 0, e.size, &mut Vec::new()));
 			match (read, locked) {
-				(Ok(s), _) => sum = Some(s),
+				(Ok(s), _) => old.sum = Some(s),
 				(Err(_), Some(_)) => return Err(Fail::Leave(Reason::DiskError, locked)),
 				(Err(_), None) => return Ok(None),
 			}
 		}
-		Ok(Some(Found::Compare((path, m.len(), sum), locked)))
+		Ok(Some(Found::Compare(old, locked)))
 	}
 
 	/// Ask for a file, from where the partial file ends if it is of this one.
-	fn want(
-		&mut self,
-		e: Entry,
-		old: Option<(PathBuf, u64, Option<[u8; 32]>)>,
-		locked: Option<Obstacle>,
-	) -> Control {
+	fn want(&mut self, e: Entry, old: Option<Theirs>, locked: Option<Obstacle>) -> Control {
 		let sig = store::signature(&e);
 		let part = &self.journal.part;
 		// Another large file before it takes the partial file's place.
@@ -856,10 +923,10 @@ impl Saver {
 		let want = Control::Want {
 			from,
 			tail,
-			old: old.as_ref().map_or(0, |o| o.1),
+			old: old.as_ref().map_or(0, |o| o.size),
 			sum: old
 				.as_ref()
-				.and_then(|o| o.2)
+				.and_then(|o| o.sum)
 				.map_or(String::new(), |s| store::hex(&s)),
 			check: locked,
 		};
@@ -908,13 +975,14 @@ impl Saver {
 			return Err(Reason::Protocol);
 		}
 		let name = w.entry.path.clone();
-		let old = w.old.filter(|_| compare > 0).map(|(path, size, sum)| Old {
-			path,
-			size,
+		let old = w.old.filter(|_| compare > 0).map(|o| Old {
+			path: o.path,
+			size: o.size,
+			seen: o.seen,
 			file: None,
 			id: compare,
-			told: if sum.is_some() { w.entry.size } else { from },
-			sums: sum.into_iter().map(Some).collect(),
+			told: if o.sum.is_some() { w.entry.size } else { from },
+			sums: o.sum.into_iter().map(Some).collect(),
 			same: Vec::new(),
 			buf: Vec::new(),
 		});
@@ -1171,7 +1239,10 @@ impl Saver {
 			// All of it is the start of the longer file here.
 			self.write_same(port, report)?;
 		}
-		let c = self.current.take().ok_or(Reason::Protocol)?;
+		let mut c = self.current.take().ok_or(Reason::Protocol)?;
+		if let Some(old) = c.old.as_mut().filter(|_| c.file.is_none()) {
+			c.spoiled = !old.still_same(port)?;
+		}
 		if c.spoiled {
 			return Err(Fail::Leave(Reason::Changed, None));
 		}
@@ -1233,6 +1304,7 @@ impl Saver {
 				return Err(Fail::Leave(Reason::Refused, None));
 			}
 			let path = self.at(&here);
+			let replaces = old.is_some();
 			if let Some(m) = old {
 				if m.permissions().readonly() {
 					return Err(Fail::Leave(Reason::DiskError, Some(Obstacle::ReadOnly)));
@@ -1247,7 +1319,21 @@ impl Saver {
 			if let Some(f) = &self.config.before_replace {
 				f(&path).map_err(|e| at_one_place(&e))?;
 			}
+			// Flushing takes a while. What came to this place since is not ours to replace, nor is
+			// what another transfer of this process gives this name now.
+			if self.dir(parents, report)? != parent {
+				return Err(IN_THE_WAY);
+			}
+			let one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+			let as_seen = match std::fs::symlink_metadata(&path) {
+				Ok(m) => replaces && m.is_file(),
+				Err(e) => e.kind() == ErrorKind::NotFound,
+			};
+			if !as_seen {
+				return Err(IN_THE_WAY);
+			}
 			std::fs::rename(&part, &path).map_err(|e| at_one_place(&e))?;
+			drop(one);
 			self.names.add(&path);
 			self.note(&e, &parent, &plain, &path, flushed)?;
 			report.status.files += 1;

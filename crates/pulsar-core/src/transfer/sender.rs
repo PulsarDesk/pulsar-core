@@ -493,7 +493,7 @@ impl Reader<'_> {
 				Control::Sum { of, sum } => {
 					// What is left over from a file that ended early is of no use.
 					if of == self.compared {
-						if self.sums.len() >= 1024 {
+						if self.sums.len() >= 1024 || sum.len() > 64 {
 							return Err(Reason::Protocol);
 						}
 						self.sums.push_back(sum);
