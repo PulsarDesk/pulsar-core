@@ -428,6 +428,8 @@ fn probe_command_is_one_frame_to_null() {
 	assert!(j.contains("-frames:v 1"), "exactly one frame");
 	assert!(j.contains("av1_nvenc"));
 	assert!(j.ends_with("null -"), "discards output");
+	assert!(j.contains("-f rtp -packetsize 1200 pipe:1 "), "through the RTP muxer: {j}");
+	assert!(!j.contains("://"), "opens no socket (the firewall would ask about ffmpeg): {j}");
 	// VA-API probe declares the device + uploads.
 	let (_, va) = probe_command(HwEncoder::Vaapi, VCodec::H265, "/dev/dri/renderD128").unwrap();
 	let j = va.join(" ");

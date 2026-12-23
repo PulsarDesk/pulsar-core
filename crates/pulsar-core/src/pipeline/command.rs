@@ -515,12 +515,16 @@ pub fn probe_command(
 	// for a stream `encode_command` then can't start ("ffmpeg did not start", dead video). With
 	// the muxer in the probe, validation fails on such builds and `resolve_codec_validated`
 	// degrades AV1 to HEVC/H.264 instead; a future build where AV1-over-RTP works passes the
-	// probe and re-enables it with no code change. One frame to the loopback discard port.
+	// probe and re-enables it with no code change. One frame to stdout (the caller drops it), not
+	// to an `rtp://` address: that opens a socket that listens on every network, and Windows then
+	// asks at every first start whether ffmpeg may through the firewall.
 	if codec == VCodec::Av1 {
 		a.extend([
 			s("-f"),
 			s("rtp"),
-			s("rtp://127.0.0.1:9"),
+			s("-packetsize"),
+			s("1200"),
+			s("pipe:1"),
 			s("-frames:v"),
 			s("1"),
 		]);
