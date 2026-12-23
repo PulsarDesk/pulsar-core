@@ -49,8 +49,9 @@ const DENIED_AFTER: Us = 5_000_000;
 const NO_CONTROL: &str = "No permission: the other device has not given you control";
 /// ... once for all files it sends together.
 const TOLD_AGAIN: Us = 2_000_000;
-/// Old protocol: chunks per millisecond (8 MB/s of file, four times that on the wire).
-const OLD_CHUNKS_PER_MS: f64 = 4.0;
+/// Old protocol: chunks per millisecond (4 MB/s of file, four times that on the wire). Twice that
+/// lost a piece of every eighth 9 MB file between two PCs on a gigabit network.
+const OLD_CHUNKS_PER_MS: f64 = 2.0;
 /// ... and at once: they are 8 KB datagrams, and nothing repairs a full socket buffer there.
 const OLD_BURST: f64 = 12.0;
 

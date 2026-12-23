@@ -22,6 +22,9 @@ use crate::service::DataMsg;
 const CHUNK: usize = 2048;
 /// How long pieces may still come in after the end was announced.
 const LATE: Duration = Duration::from_secs(3);
+/// The end waits this long after the last piece. An old version drops the file when the end comes
+/// first, and it does: a piece is split on the wire, the small end is not and overtakes it.
+const END_AFTER: Duration = Duration::from_millis(250);
 /// A transfer without its end is given up after this much silence.
 const SILENT: Duration = Duration::from_secs(600);
 const OPEN_MAX: usize = 4096;
@@ -113,6 +116,9 @@ fn send_all(
 		}
 		if about.size != size || !file.still(&about) {
 			return Err(Reason::Changed);
+		}
+		if size > 0 {
+			std::thread::sleep(END_AFTER);
 		}
 		put(DataMsg::FileEnd { id })?;
 		report.status.files += 1;
@@ -643,6 +649,29 @@ mod tests {
 		g.r.on(DataMsg::FileEnd { id: 7 });
 		g.r.on(begin(0, "a.bin", 0, 0));
 		assert!(g.dir.join("a (1).bin").exists() && g.r.open.is_empty());
+	}
+
+	#[test]
+	fn the_end_does_not_overtake_the_last_piece() {
+		let g = rig("legacy-end");
+		let file = g.dir.join("a");
+		std::fs::write(&file, vec![1u8; CHUNK + 1]).unwrap();
+		let (tx, mut rx) = mpsc::channel(64);
+		let config = g.r.config.clone();
+		let send = std::thread::spawn(move || {
+			let stop = Arc::new(Stop::default());
+			send("i", "aa", "a", Ok(vec![Source::path(file)]), config, tx, Arc::default(), stop);
+		});
+		let (mut pieces, mut last) = (0, Instant::now());
+		while let Some(m) = rx.blocking_recv() {
+			match m {
+				DataMsg::FileChunk { .. } => (pieces, last) = (pieces + 1, Instant::now()),
+				DataMsg::FileEnd { .. } => assert!(last.elapsed() >= END_AFTER * 9 / 10),
+				_ => {}
+			}
+		}
+		send.join().unwrap();
+		assert_eq!((pieces, g.last()), (2, State::Done));
 	}
 
 	#[test]
