@@ -423,6 +423,13 @@ pub struct StreamReq {
 	/// a parity datagram, and an old host ignores the field.
 	#[serde(default)]
 	pub audio_fec: bool,
+	/// The client moves its decoder to the codec the host names in its stats line when that is
+	/// not the requested one (`H.265 (requested AV1) · …`), so a host without an encoder for
+	/// [`codec`](Self::codec) may stream another. `#[serde(default)]` (false): the decoder of
+	/// any other client is fixed before the stream starts and would stay black, so it gets the
+	/// host's error instead.
+	#[serde(default)]
+	pub follows_codec: bool,
 }
 
 /// Client → host feedback the adaptive controller sends every window as
@@ -1195,6 +1202,7 @@ mod tests {
 			req.decode_codecs.is_empty(),
 			"missing decode_codecs defaults to empty (= unknown → host doesn't clamp)"
 		);
+		assert!(!req.follows_codec, "a client that does not say so gets the host's error, not another codec");
 		assert!(req.decode_yuv444.is_empty(), "missing decode_yuv444 → empty (4:2:0 only)");
 		assert!(
 			!req.media_over_session,
