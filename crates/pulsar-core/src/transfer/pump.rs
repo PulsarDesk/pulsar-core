@@ -272,6 +272,7 @@ impl Transfers {
 			known: HashMap::new(),
 			later: Vec::new(),
 			cancelled: HashSet::new(),
+			telling: HashMap::new(),
 			asking: HashSet::new(),
 			old_out: None,
 			old_credit: (0.0, 0),
@@ -656,6 +657,9 @@ struct Pump {
 	later: Vec<Cmd>,
 	/// Told to stop for good. A worker that was ending for another reason is cancelled after it.
 	cancelled: HashSet<String>,
+	/// Pipes that tell the peer that a transfer is given up. Its job stays, `dropped`, until the peer has
+	/// heard it: a session that ends first leaves that to the next one.
+	telling: HashMap<u32, String>,
 	/// Transfers the peer started and is asked about.
 	asking: HashSet<String>,
 	/// The one file going out the old way.
@@ -1528,6 +1532,7 @@ impl Pump {
 					}
 					let p = self.pipes.remove(i);
 					self.remember(pipe, code);
+					self.told(pipe);
 					match p.worker {
 						Some(w) if p.done_at.is_none() && code == ASKED => {
 							if !p.ours && self.asking.len() >= PEER_ASKS {
@@ -1554,7 +1559,10 @@ impl Pump {
 					}
 				}
 			}
-			Frame::ResetAck { pipe } => self.resets.retain(|r| r.pipe != pipe),
+			Frame::ResetAck { pipe } => {
+				self.resets.retain(|r| r.pipe != pipe);
+				self.told(pipe);
+			}
 		}
 	}
 
@@ -1889,7 +1897,22 @@ impl Pump {
 
 	fn close(&mut self, i: usize, code: u8, now: Us) {
 		let p = self.pipes.remove(i);
+		if code == Reason::Cancelled.code() && store::given_up(&self.config.state_dir, &p.transfer)
+		{
+			self.telling.insert(p.id, p.transfer);
+		}
 		self.reset(p.id, code, now);
+	}
+
+	/// The peer knows what this pipe had to say. Was it that a transfer is given up, its job may go.
+	fn told(&mut self, pipe: u32) {
+		let Some(id) = self.telling.remove(&pipe) else {
+			return;
+		};
+		let dir = &self.config.state_dir;
+		if Job::load(dir, &id).is_some_and(|j| j.peer == self.key && j.dropped) {
+			Job::remove(dir, &id);
+		}
 	}
 
 	// ---- What goes out ----
@@ -1951,7 +1974,8 @@ impl Pump {
 			.pipes
 			.iter()
 			.filter(|p| p.ours && p.done_at.is_none())
-			.count() < self.config.parallel.max(1)
+			.count()
+			< self.config.parallel.max(1)
 		{
 			let Some(mut s) = self.waiting.pop_front() else {
 				return;
@@ -1968,7 +1992,7 @@ impl Pump {
 			let id = s.job.id.clone();
 			if s.job.dropped {
 				p.tx.write(Record::Control(Control::Drop { id: id.clone() }).encode());
-				Job::remove(&self.config.state_dir, &id);
+				self.telling.insert(p.id, id);
 				// Nothing comes back but the acknowledgement.
 				p.done_at = Some(now);
 				self.pipes.push(p);
@@ -2122,6 +2146,12 @@ impl Pump {
 				.is_some_and(|t| p.tx.idle() || p.left_at.is_some() || now - t > 30_000_000)
 		};
 		while let Some(i) = self.pipes.iter().position(over) {
+			let p = &self.pipes[i];
+			if p.tx.idle() {
+				self.told(p.id);
+			} else {
+				self.telling.remove(&p.id);
+			}
 			self.close(i, 0, now);
 		}
 	}

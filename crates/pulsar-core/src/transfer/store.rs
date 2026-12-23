@@ -224,6 +224,11 @@ pub fn settle(dir: &Path, peer: &str, id: &str, why: Option<Reason>) -> bool {
 		return false;
 	}
 	match why.filter(|w| w.resumable()) {
+		// Given up here: the peer may not have heard it when this session ends, so the job stays until it has.
+		None if why == Some(Reason::Cancelled) && given_up(dir, id) => {
+			Job::update(dir, peer, id, |j| j.dropped = true);
+			return true;
+		}
 		None => {
 			Job::remove(dir, id);
 			return true;

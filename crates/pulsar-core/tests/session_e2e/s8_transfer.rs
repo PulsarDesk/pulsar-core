@@ -302,7 +302,10 @@ async fn a_callback_that_panics() {
 	let b = broken.clone();
 	let r = rig_with("panics", 920, move |h, _| {
 		h.before_write = Some(Arc::new(move |w| {
-			assert!(w.len == 0 || !b.load(SeqCst), "(this one is meant to happen)");
+			assert!(
+				w.len == 0 || !b.load(SeqCst),
+				"(this one is meant to happen)"
+			);
 			Ok(())
 		}));
 	})
@@ -337,6 +340,48 @@ async fn a_filter_goes_on_after_a_dropped_connection() {
 	r.done(&id, LONG).await;
 	let got: Vec<_> = tree(&r.h.saved()).into_keys().collect();
 	assert_eq!(got, ["Home", "Home/a.bin"]);
+}
+
+/// Given up while it runs, and the session is over before the other side heard it: it is told when
+/// it is connected next, and its partial file goes. Then nothing is left of it on either side.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_the_other_side_did_not_hear() {
+	let mut r = rig("unheard", 935).await;
+	r.pair.impair(Link::delay_ms(5).rate(60_000, 100));
+	r.c.file("a.bin", 30_000_000);
+	r.h.file("b.bin", 30_000_000);
+	let up = r.up().send(vec![Source::path(r.c.src().join("a.bin"))], "");
+	let down = r.up().fetch("b.bin", false, r.c.saved());
+	for (side, id) in [(&r.h, &up), (&r.c, &down)] {
+		until("it runs", SOON, || side.bytes(id) > 3_000_000).await;
+	}
+	// Nothing gets through any more.
+	r.pair.impair(Link {
+		down: true,
+		..Link::delay_ms(5)
+	});
+	for id in [&up, &down] {
+		r.up().cancel(id);
+		until("given up here", SOON, || r.c.is(id, CANCELLED)).await;
+	}
+	drop(r.client);
+	let lost = State::Paused(Reason::Disconnected);
+	until("the host lost it", LONG, || r.h.is(&up, lost)).await;
+	assert!(stored(&r.c.config.state_dir).is_empty());
+	r.pair.impair(Link::delay_ms(5));
+	r.client = connect(&r.pair, &r.c).await;
+	until("the host knows", SOON, || r.h.is(&up, CANCELLED)).await;
+	let empty = |d: &Path| std::fs::read_dir(d).map_or(0, Iterator::count) == 0;
+	until("no partial file is left", SOON, || {
+		empty(&r.h.saved()) && empty(&r.c.saved())
+	})
+	.await;
+	let jobs = |s: &Side| {
+		let d = std::fs::read_dir(&s.config.state_dir).unwrap().flatten();
+		d.filter(|f| f.file_name().to_string_lossy().starts_with("job-"))
+			.count()
+	};
+	until("no job is left", SOON, || jobs(&r.c) == 0).await;
 }
 
 /// The other side is told what is wrong with the target.
@@ -806,7 +851,9 @@ async fn resume_at_once_is_not_lost() {
 		r.done(&id, LONG).await;
 		assert_same(&r.c.src(), &r.h.saved());
 		assert_same(&r.h.src(), &r.c.saved());
-		quick.iter().for_each(|q| *q.0.lock().unwrap() = Inner::default());
+		quick
+			.iter()
+			.for_each(|q| *q.0.lock().unwrap() = Inner::default());
 	}
 }
 
@@ -878,7 +925,9 @@ async fn the_last_word_counts() {
 			}
 		}
 	}
-	quick.iter().for_each(|q| *q.0.lock().unwrap() = Inner::default());
+	quick
+		.iter()
+		.for_each(|q| *q.0.lock().unwrap() = Inner::default());
 }
 
 /// A fetch the other side has not answered yet can be paused and cancelled.
@@ -1134,7 +1183,10 @@ async fn a_question_taken_back_that_comes_late() {
 	for f in [take_back(7), ask(7, &late), ask(8, &usual)] {
 		assert!(host.on_payload(&f));
 	}
-	until("the usual one is served", SOON, || r.h.status(&usual).is_some()).await;
+	until("the usual one is served", SOON, || {
+		r.h.status(&usual).is_some()
+	})
+	.await;
 	secs(1).await;
 	assert!(r.h.status(&late).is_none(), "{:?}", r.h.status(&late));
 }
