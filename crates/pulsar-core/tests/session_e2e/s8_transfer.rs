@@ -503,6 +503,12 @@ async fn no_control_is_said() {
 
 const TOTAL: u64 = 40_000_000;
 
+/// 40 Mbit/s. On a link without a rate many MB are on their way when a copy stops, much of a limit
+/// as small as `TOTAL`: up to 96 % of it was used on a busy CI machine.
+fn real_link() -> Link {
+	Link::delay_ms(5).rate(40_000, 100)
+}
+
 /// The relay drops everything after `TOTAL` bytes. Tells the host, the client, or nobody.
 async fn limited(seed: u64, name: &str, told: [bool; 2]) -> (Pair, Side, Side) {
 	let limits = pulsar_relay::Limits {
@@ -514,6 +520,7 @@ async fn limited(seed: u64, name: &str, told: [bool; 2]) -> (Pair, Side, Side) {
 	for (node, tell) in [pair.h, pair.c].into_iter().zip(told) {
 		pair.world.tell_total(node, if tell { TOTAL } else { 0 });
 	}
+	pair.impair(real_link());
 	let sides = ["h", "c"].map(|s| Side::new(&format!("{name}-{s}")));
 	let [h, c] = sides;
 	(pair, h, c)
@@ -524,10 +531,9 @@ fn through(pair: &Pair) -> u64 {
 	pair.world.count(pair.h, End::Relay).bytes + pair.world.count(pair.c, End::Relay).bytes
 }
 
-/// The copy leaves about a quarter of the limit to the picture. On a busy CI machine more is on its way when it stops:
-/// 84 and 87 % were seen, where a free one stays under 80 %.
+/// The copy leaves about a quarter of the limit to the picture.
 fn stopped_in_time(used: u64) -> bool {
-	used > TOTAL * 65 / 100 && used < TOTAL * 95 / 100
+	used > TOTAL * 65 / 100 && used < TOTAL * 85 / 100
 }
 
 /// Whichever side was told, and whoever sends: the copy stops in time, says why on both sides, and
@@ -594,7 +600,6 @@ async fn a_copy_stops_before_the_relays_data_limit() {
 async fn reconnects_do_not_get_round_the_data_limit() {
 	let (pair, h, c) = limited(915, "round", [true, true]).await;
 	let _host = pair.host(Policy::unattended().files(h.config.clone()));
-	pair.impair(Link::delay_ms(5).rate(40_000, 100));
 	c.file("a.bin", 60_000_000);
 	let mut client = connect(&pair, &c).await;
 	let id = client
@@ -645,6 +650,7 @@ async fn the_relay_itself_tells_its_limit() {
 	};
 	let world = World::with_limits(918, limits).await;
 	let pair = Pair::in_world(world, NetworkMode::RelayOnly).await;
+	pair.impair(real_link());
 	let (h, c) = (Side::new("real-h"), Side::new("real-c"));
 	let _host = pair.host(Policy::unattended().files(h.config.clone()));
 	c.file("a.bin", 45_000_000);
