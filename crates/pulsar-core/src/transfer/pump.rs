@@ -584,6 +584,9 @@ impl Relay {
 	}
 }
 
+/// How often the use of the relay is written down.
+const NOTE_EVERY: Us = 10_000_000;
+
 struct Pump {
 	number: u64,
 	last: Arc<Mutex<HashMap<String, Status>>>,
@@ -592,8 +595,8 @@ struct Pump {
 	copied: u64,
 	/// When that was written down.
 	noted: Us,
-	/// Of what this side started: `copied` when it began here, and what it had used up in earlier
-	/// sessions since the user started or continued it.
+	/// Of what this side started: `copied` when it was written down last, and what it had used up
+	/// by then, in this session and earlier ones, since the user started or continued it.
 	shares: HashMap<String, (u64, u64)>,
 	/// When the peer's engine last said anything.
 	last_frame: Us,
@@ -812,10 +815,14 @@ impl Pump {
 		if self.relay.limit() == 0 {
 			return;
 		}
-		for (id, (from, before)) in &self.shares {
-			let used = before + (self.copied - from);
+		for (id, (from, before)) in &mut self.shares {
+			// Added to what is stored, not in its place: right after a reconnect the engine of the
+			// session before may still write down its own.
+			let more = self.copied - *from;
 			let dir = &self.config.state_dir;
-			Job::update(dir, &self.key, id, |j| j.relayed = used);
+			if let Some(j) = Job::update(dir, &self.key, id, |j| j.relayed += more) {
+				(*from, *before) = (self.copied, j.relayed);
+			}
 		}
 	}
 
@@ -1102,7 +1109,7 @@ impl Pump {
 			.then_some(self.cap as f64 * 125.0 * 0.92 - self.stream_rate * 1.05);
 		self.cc.set_cap(cap);
 		self.watch_relay(&link, now).await;
-		if now >= self.noted + 10_000_000 {
+		if now >= self.noted + NOTE_EVERY {
 			self.noted = now;
 			self.note_shares();
 		}
@@ -1969,9 +1976,12 @@ impl Pump {
 			}
 			let begun = std::mem::replace(&mut s.job.begun, true);
 			// Also a sign of life: a copy may take longer than what is left alone is kept.
-			Job::update(&self.config.state_dir, &self.key, &id, |j| j.begun = true);
+			let stored = Job::update(&self.config.state_dir, &self.key, &id, |j| j.begun = true);
 			self.known.insert(id.clone(), s.clone());
-			self.shares.insert(id.clone(), (self.copied, s.job.relayed));
+			let used = stored.map_or(s.job.relayed, |j| j.relayed);
+			self.shares.insert(id.clone(), (self.copied, used));
+			// Soon, for what the session before has written down by then.
+			self.noted = now.saturating_sub(NOTE_EVERY - 1_000_000);
 			let job = s.job.clone();
 			match s.job.what {
 				What::Fetch { path, into, .. } => {
