@@ -31,6 +31,75 @@ pub struct ViGEmGamepad {
 	x_notify: std::sync::Mutex<Option<std::pin::Pin<Box<vigem_client::XRequestNotification>>>>,
 }
 
+/// `GUID_DEVINTERFACE_BUSENUM_VIGEM`: how every program finds the bus driver.
+pub const BUS_INTERFACE: u128 = 0x96E42B22_F5E9_42F8_B043_ED0F932F014F;
+
+/// The oldest driver that takes the full DualShock 4 report. With an older one a virtual
+/// DualShock 4 has no PS button.
+pub const FULL_DS4_VERSION: &str = "1.17";
+
+/// A ViGEmBus is there and speaks our version of its interface: pads can be created.
+pub fn bus_answers() -> bool {
+	vigem_client::Client::connect().is_ok()
+}
+
+/// The device ids (`ROOT\SYSTEM\0001`) of every running ViGEmBus, whoever installed it.
+pub fn buses() -> Vec<String> {
+	bus_nodes().into_iter().map(|n| n.0).collect()
+}
+
+/// How many virtual pads are plugged into the running buses, from any program. The driver takes
+/// a pad away when the program that made it closes or dies, so these are all in use.
+pub fn pads_connected() -> usize {
+	use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+	bus_nodes()
+		.iter()
+		.map(|(_, bus)| unsafe {
+			let mut child = 0u32;
+			let mut n = 0;
+			let mut r = CM_Get_Child(&mut child, *bus, 0);
+			while r == CR_SUCCESS {
+				n += 1;
+				let of = child;
+				r = CM_Get_Sibling(&mut child, of, 0);
+			}
+			n
+		})
+		.sum()
+}
+
+/// `(device id, devinst)` of every running bus.
+fn bus_nodes() -> Vec<(String, u32)> {
+	use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+	let guid = windows_sys::core::GUID::from_u128(BUS_INTERFACE);
+	let mut out = Vec::new();
+	unsafe {
+		let set = SetupDiGetClassDevsW(
+			&guid,
+			std::ptr::null(),
+			std::ptr::null_mut(),
+			DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+		);
+		if set == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE as HDEVINFO {
+			return out;
+		}
+		for i in 0.. {
+			let mut dev: SP_DEVINFO_DATA = std::mem::zeroed();
+			dev.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+			if SetupDiEnumDeviceInfo(set, i, &mut dev) == 0 {
+				break;
+			}
+			let mut id = [0u16; 512];
+			if CM_Get_Device_IDW(dev.DevInst, id.as_mut_ptr(), id.len() as u32, 0) == CR_SUCCESS {
+				let n = id.iter().position(|&c| c == 0).unwrap_or(id.len());
+				out.push((String::from_utf16_lossy(&id[..n]), dev.DevInst));
+			}
+		}
+		SetupDiDestroyDeviceInfoList(set);
+	}
+	out
+}
+
 impl ViGEmGamepad {
 	/// Create a virtual gamepad for `kind` with an explicit emulation target.
 	///
@@ -254,5 +323,19 @@ impl RumbleReader for Ds4Rumble {
 				None
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Reads only, on whatever PC this runs: whoever answers is also listed.
+	#[test]
+	fn a_bus_that_answers_is_listed() {
+		let buses = buses();
+		eprintln!("buses {buses:?}, pads {}", pads_connected());
+		assert!(!bus_answers() || !buses.is_empty());
+		assert!(!buses.is_empty() || pads_connected() == 0);
 	}
 }

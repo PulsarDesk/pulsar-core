@@ -82,7 +82,7 @@ pub mod pad_cleanup;
 
 /// Windows host-side virtual gamepad via **ViGEmBus** — see [`vigem::ViGEmGamepad`].
 #[cfg(windows)]
-mod vigem;
+pub mod vigem;
 
 /// Windows host-side virtual gamepad via Duo's own controller driver (inside a Duo
 /// multi-seat session) — see [`duo::DuoGamepad`].
