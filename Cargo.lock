@@ -1860,7 +1860,7 @@ dependencies = [
 [[package]]
 name = "pulsar-proto"
 version = "0.1.0-dev.27"
-source = "git+https://github.com/PulsarDesk/pulsar-proto#a5718b9f3d346a9b4a60a836d4d32135c7d3c65d"
+source = "git+https://github.com/PulsarDesk/pulsar-proto#ac87a197e740369884c1a3349ae2629c0e641b62"
 dependencies = [
  "bincode",
  "rand",
@@ -1872,7 +1872,7 @@ dependencies = [
 [[package]]
 name = "pulsar-relay"
 version = "0.1.0-dev.27"
-source = "git+https://github.com/PulsarDesk/relay#5e4d800eb9b6a4909dca34d2660d4ed9433203db"
+source = "git+https://github.com/PulsarDesk/relay#d61e3ed9402101b544dee24511396810fe764ff9"
 dependencies = [
  "ahash",
  "anyhow",

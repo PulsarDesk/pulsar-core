@@ -630,7 +630,6 @@ async fn a_relay_that_does_not_tell_its_limit() {
 }
 
 /// The real thing, without the test's help.
-#[ignore = "needs a pulsar-relay that sends SessionExt; the locked one does not yet"]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_relay_itself_tells_its_limit() {
 	let limits = pulsar_relay::Limits {
