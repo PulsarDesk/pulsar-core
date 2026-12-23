@@ -11,7 +11,8 @@
 //! - **Ratio trim**: the read step is `base × (1 + P)`. `base` is the source's measured mean
 //!   rate over a few seconds ÷ 48 kHz (limited to ±3 %): it grows only when the source
 //!   really runs fast or slow, and — unlike an integrator — can't wind up on bursts or
-//!   underruns. P (±0.5 %) pulls the smoothed fill back to the target.
+//!   underruns. Time in which the source is idle does not count. P (±0.5 %) pulls the smoothed
+//!   fill back to the target.
 //! - **Overflow** past the target + [`HEADROOM_MS`] (a burst): drop back to the target, crossfaded over 1 ms.
 //! - **Underrun**: the last sample fades out over 2 ms, then silence until the prebuffer is
 //!   back (an idle endpoint delivers nothing at all).
@@ -38,6 +39,10 @@ const KP: f64 = 0.5;
 const BASE_MAX: f64 = 0.03;
 /// Time constant of the source-rate estimate (s).
 const RATE_TAU: f64 = 4.0;
+/// Longest wait for the next delivery that still says something about the source's rate (s).
+/// After a longer one the source was idle, not slow. Bursts further apart than
+/// this would run the buffer dry anyway.
+const IDLE_S: f64 = 0.1;
 /// Time constant of the fill average the controller reads (s).
 const FILL_TAU: f64 = 0.25;
 /// Frames of the fades.
@@ -64,8 +69,10 @@ pub struct DriftResampler {
 	/// Output frames since the last underrun or target step-down.
 	calm: u64,
 	avg_fill: f64,
-	/// Frames pushed since the last pull, and the source-rate estimate (frames/s).
+	/// Frames pushed since the last pull, the wall time since the last delivery (s), and the
+	/// source-rate estimate (frames/s).
 	pushed: u64,
+	waited: f64,
 	in_rate: f64,
 	ratio: f64,
 	/// Output gain ramp after (re)priming.
@@ -101,6 +108,7 @@ impl DriftResampler {
 			calm: 0,
 			avg_fill: target,
 			pushed: 0,
+			waited: 0.0,
 			in_rate: RATE,
 			ratio: 1.0,
 			fade_in: FADE_IN,
@@ -165,8 +173,17 @@ impl DriftResampler {
 		}
 		let a = 1.0 - (-dt / FILL_TAU).exp();
 		self.avg_fill += (self.fill() - self.avg_fill) * a;
-		let inst = std::mem::take(&mut self.pushed) as f64 / dt;
-		self.in_rate += (inst - self.in_rate) * (1.0 - (-dt / RATE_TAU).exp());
+		// Measured from delivery to delivery. An idle endpoint delivers nothing: counting that
+		// as "0 frames/s" played the next sound up to 3 % flat for its first 15 s.
+		self.waited += dt;
+		if self.pushed > 0 {
+			let frames = std::mem::take(&mut self.pushed) as f64;
+			let waited = std::mem::take(&mut self.waited);
+			if waited <= IDLE_S {
+				let a = 1.0 - (-waited / RATE_TAU).exp();
+				self.in_rate += (frames / waited - self.in_rate) * a;
+			}
+		}
 		if !self.primed {
 			return;
 		}
@@ -437,5 +454,155 @@ mod tests {
 		);
 		assert_eq!(*out.last().unwrap(), 0.0);
 		assert!(rs.stats().underruns >= 1);
+	}
+
+	/// What the listener gets: per 250 ms of tone the pitch against the source's own (1.0 =
+	/// right, 0.97 = 3 % flat) and the highest fill (ms), plus the stats at the end.
+	struct Heard {
+		pitch: Vec<f64>,
+		fill: Vec<f64>,
+		stats: JitterStats,
+	}
+	impl Heard {
+		/// Largest pitch error from `from` seconds of tone on.
+		fn error(&self, from: f64) -> f64 {
+			self.pitch[(from * 4.0) as usize..]
+				.iter()
+				.map(|p| (p - 1.0).abs())
+				.fold(0.0, f64::max)
+		}
+	}
+
+	/// Play a 1 kHz tone after `quiet` seconds in which the sink delivered nothing.
+	/// `clock`: the source's clock against the wall (1.001 = 0.1 % fast). The capture polls every
+	/// 10 ms and finds a burst every 5-30 ms, like the measured sink. `stall`: seconds of tone at which
+	/// the source holds everything back for 100 ms, then delivers it at once.
+	fn listen(
+		rs: &mut DriftResampler,
+		quiet: f64,
+		clock: f64,
+		seconds: f64,
+		stall: Option<f64>,
+	) -> Heard {
+		let mut rng = Rng(21);
+		let mut heard = Heard {
+			pitch: Vec::new(),
+			fill: Vec::new(),
+			stats: JitterStats::default(),
+		};
+		let mut block = Vec::new();
+		for _ in 0..(quiet * 200.0) as usize {
+			block.clear();
+			rs.pull(240, &mut block);
+		}
+		let (mut owed, mut sent, mut next_burst) = (0.0f64, 0u64, 0.0f64);
+		let (mut prev, mut n, mut first, mut last, mut periods) =
+			(0.0f32, 0u64, None, 0.0f64, 0u32);
+		let mut high = 0.0f64;
+		for step in 0..(seconds * 200.0) as u64 {
+			let t = step as f64 * 0.005;
+			owed += 240.0 * clock;
+			let held = stall.is_some_and(|s| t >= s && t < s + 0.1);
+			if step % 2 == 0 && t >= next_burst && !held {
+				let frames = (owed - sent as f64) as u64;
+				let pcm: Vec<f32> = (sent..sent + frames)
+					.flat_map(|i| {
+						[((i % 48) as f64 / 48.0 * std::f64::consts::TAU).sin() as f32 * 0.5; 2]
+					})
+					.collect();
+				sent += frames;
+				rs.push(&pcm);
+				next_burst = t + 0.005 + rng.next() * 0.025;
+			}
+			block.clear();
+			rs.pull(240, &mut block);
+			high = high.max(rs.fill() / 48.0);
+			for f in block.chunks_exact(2) {
+				if prev < 0.0 && f[0] >= 0.0 {
+					last = n as f64 - (f[0] / (f[0] - prev)) as f64;
+					match first {
+						None => first = Some(last),
+						Some(_) => periods += 1,
+					}
+				}
+				prev = f[0];
+				n += 1;
+			}
+			if (step + 1) % 50 == 0 {
+				let span = last - first.unwrap_or(last);
+				let hz = if span > 0.0 {
+					periods as f64 * RATE / span
+				} else {
+					0.0
+				};
+				heard.pitch.push(hz / 1000.0 / clock);
+				heard.fill.push(high);
+				(first, periods, high) = (None, 0, 0.0);
+			}
+		}
+		heard.stats = rs.stats();
+		heard
+	}
+
+	/// Right pitch 4 s into a sound, whatever came before it, without a break and with the delay
+	/// near the target. Until then the fill trim (±0.5 %) and a source clock not yet measured may
+	/// show. Counting the silence before as "0 frames/s" was up to 3.6 % off here.
+	#[test]
+	fn a_sound_after_silence_has_the_right_pitch() {
+		for clock in [1.0, 1.001, 0.999, 1.005, 0.995] {
+			for quiet in [0.0, 0.5, 30.0] {
+				let mut rs = DriftResampler::new();
+				let h = listen(&mut rs, quiet, clock, 7.0, None);
+				let ctx = format!(
+					"clock {clock} quiet {quiet} {:?} pitch {:?}",
+					h.stats, h.pitch
+				);
+				assert!(h.error(0.0) < 0.011 && h.error(4.0) < 0.003, "{ctx}");
+				assert_eq!(h.stats, JitterStats::default(), "{ctx}");
+				assert!(
+					h.fill.iter().all(|&ms| ms < TARGET_MS + 15.0),
+					"{ctx} fill {:?}",
+					h.fill
+				);
+				// And the next sound after a pause (the first one's end is an underrun).
+				let h = listen(&mut rs, 3.0, clock, 7.0, None);
+				assert!(
+					h.error(0.0) < 0.011 && h.error(4.0) < 0.003,
+					"after a pause: clock {clock} pitch {:?}",
+					h.pitch
+				);
+				assert_eq!(
+					(h.stats.underruns, h.stats.overflows),
+					(1, 0),
+					"after a pause: {:?}",
+					h.stats
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn ten_minutes_keep_the_pitch_and_the_delay() {
+		for (clock, stall) in [(1.0, None), (1.005, None), (0.995, None), (1.0, Some(20.0))] {
+			let mut rs = DriftResampler::new();
+			let h = listen(&mut rs, 30.0, clock, 600.0, stall);
+			// The held-back 100 ms cost one gap and one drop, nothing later.
+			let breaks = stall.is_some() as u64;
+			assert_eq!(
+				(h.stats.underruns, h.stats.overflows),
+				(breaks, breaks),
+				"clock {clock}"
+			);
+			assert!(
+				h.error(30.0) < 0.003,
+				"clock {clock} stall {stall:?}: {}",
+				h.error(30.0)
+			);
+			let high = h.fill[120..].iter().cloned().fold(0.0, f64::max);
+			assert!(
+				high < TARGET_MS + 15.0,
+				"clock {clock} stall {stall:?}: {high} ms"
+			);
+		}
 	}
 }
