@@ -167,14 +167,20 @@ impl Rig {
 	}
 	pub async fn done(&self, id: &str, limit: Duration) {
 		let end = |s: Option<Status>| s.is_some_and(|s| s.state == State::Done);
-		until("the copy", limit, || {
+		// `limit` counts while nothing moves: a busy CI machine copies 200 MB at 2 MB/s.
+		let (mut at, mut since) = (0, tokio::time::Instant::now());
+		while !(end(self.h.status(id)) && end(self.c.status(id))) {
 			for s in [&self.h, &self.c] {
 				let st = s.status(id).map(|s| s.state);
 				assert!(!matches!(st, Some(State::Failed(_))), "{st:?}");
 			}
-			end(self.h.status(id)) && end(self.c.status(id))
-		})
-		.await;
+			let now = self.h.bytes(id).max(self.c.bytes(id));
+			if now > at {
+				(at, since) = (now, tokio::time::Instant::now());
+			}
+			assert!(since.elapsed() < limit, "nothing moved for {limit:?}: the copy");
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
 	}
 }
 

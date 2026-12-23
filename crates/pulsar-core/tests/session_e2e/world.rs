@@ -205,6 +205,8 @@ impl World {
 		Self::with_limits(seed, Limits::default()).await
 	}
 
+	/// Waits for a free slot. A test that still holds one world while it asks for another can wait
+	/// for ever on a small machine: drop the first one before.
 	pub async fn with_limits(seed: u64, limits: Limits) -> Self {
 		let slot = SLOTS.acquire().await.expect("never closed");
 		let relay = Relay::bind("127.0.0.1:0".parse().unwrap())

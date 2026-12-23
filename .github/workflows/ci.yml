@@ -14,6 +14,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # As in e2e.yml: unoptimized crypto and FEC make the session tests too slow for their limits.
+  CARGO_PROFILE_DEV_OPT_LEVEL: 1
+  CARGO_PROFILE_TEST_OPT_LEVEL: 1
 
 jobs:
   # Headless core tests on every target OS + arch (incl. ARM Linux for OrangePi /

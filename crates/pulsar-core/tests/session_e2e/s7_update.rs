@@ -149,6 +149,7 @@ async fn answers_in_advance() {
 	r.done(&id, LONG).await;
 	assert!(r.h.saved().join("Game (1)").exists());
 
+	drop(r); // One world at a time (see `World::with_limits`).
 	let r = rig("up-adv2", 921).await;
 	an_older_game(&r.c, &r.h);
 	let before = tree(&r.h.saved().join("Game"));
