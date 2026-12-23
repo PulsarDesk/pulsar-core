@@ -781,7 +781,10 @@ mod tests {
 		std::fs::create_dir_all(d.join("g")).unwrap();
 		std::os::unix::fs::symlink("/etc", d.join("g/etc")).unwrap();
 		std::os::unix::fs::symlink("..", d.join("g/loop")).unwrap();
-		for n in [&b"\xff.x"[..], b"\xfe.x"] {
+		// macOS's file system takes no names that are not UTF-8.
+		let odd = !cfg!(target_os = "macos");
+		let names = if odd { [&b"\xff.x"[..], b"\xfe.x"] } else { [&b"1.x"[..], b"2.x"] };
+		for n in names {
 			std::fs::write(d.join("g").join(std::ffi::OsStr::from_bytes(n)), b"x").unwrap();
 		}
 		let (got, links) = walk(vec![Source::path(d.join("g"))]);
