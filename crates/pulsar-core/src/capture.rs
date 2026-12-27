@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
+use ashpd::zbus;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -368,6 +369,30 @@ pub async fn start_full_with_au(
 	frames: Option<FrameEncoderFactory>,
 	on_au: Option<AccessUnitFn>,
 ) -> anyhow::Result<(WaylandCapture, Option<String>)> {
+	start_remembered(ip, port, encoder_fragment, restore_token, system_gst, source, frames, on_au, None).await
+}
+
+/// Told, as soon as the portal answered, what brings this share back in a later run of the app:
+/// the restore token of a shared MONITOR, or `None` when there is nothing to come back to (the
+/// person shared a window, a region or the whole workspace, or the portal keeps no permission).
+/// `None` replaces an older token.
+pub type RememberFn = Box<dyn FnOnce(Option<String>) + Send>;
+
+/// [`start_full_with_au`] whose permission may outlive the app: with `remember` the portal is
+/// asked to keep it until it is revoked (else: while the app runs). Only for a client the host
+/// user trusts for good; the caller stores the token and hands it back as `restore_token`.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_remembered(
+	ip: &str,
+	port: u16,
+	encoder_fragment: &str,
+	restore_token: Option<String>,
+	system_gst: bool,
+	source: Source,
+	frames: Option<FrameEncoderFactory>,
+	on_au: Option<AccessUnitFn>,
+	remember: Option<RememberFn>,
+) -> anyhow::Result<(WaylandCapture, Option<String>)> {
 	let window = matches!(source, Source::Window { .. });
 	// Fixed output size for a window cast: the window's aspect fitted into `max` once the
 	// portal says how big it is, else the `max` box itself (letterboxed by `add-borders`).
@@ -410,7 +435,7 @@ pub async fn start_full_with_au(
 	if let Some(why) = no_gst_path.filter(|_| frames.is_none()) {
 		anyhow::bail!(why);
 	}
-	let (mut guard, node_id, pw_fd, token, stream_rect, cast_size) = open_portal(restore_token, window).await?;
+	let (mut guard, node_id, pw_fd, token, stream_rect, cast_size) = open_portal(restore_token, window, remember).await?;
 	let size = size_for(cast_size);
 	if window {
 		tracing::info!(?cast_size, ?size, "wayland window cast");
@@ -702,22 +727,27 @@ async fn run_child(desc: &str) -> anyhow::Result<std::process::Child> {
 type PortalCast = (SessionCloseGuard, u32, OwnedFd, Option<String>, Option<Rect>, Option<(i32, i32)>);
 
 /// `window`: offer windows only (see [`Source::Window`]).
-async fn open_portal(restore_token: Option<String>, window: bool) -> anyhow::Result<PortalCast> {
-	let proxy: Screencast = Screencast::new().await?;
+async fn open_portal(
+	restore_token: Option<String>,
+	window: bool,
+	remember: Option<RememberFn>,
+) -> anyhow::Result<PortalCast> {
+	let persist = persist_mode(remember.is_some());
+	let proxy: Screencast = Screencast::with_connection(portal_connection().await?).await?;
 	let session: Session<Screencast> = proxy.create_session(Default::default()).await?;
 	let guard = SessionCloseGuard(Some(session));
-	let sources = if window { SourceType::Window.into() } else { SourceType::Monitor | SourceType::Window };
+	let sources = if window { SourceType::WINDOW } else { SourceType::MONITOR | SourceType::WINDOW };
 	let (node_id, pw_fd, token, rect, size) = async {
 		let session = guard.0.as_ref().expect("session present");
 		proxy
 			.select_sources(
 				session,
 				SelectSourcesOptions::default()
-					.set_cursor_mode(CursorMode::Embedded)
+					.set_cursor_mode(CursorMode::EMBEDDED)
 					.set_sources(sources)
 					.set_multiple(false)
 					.set_restore_token(restore_token.as_deref())
-					.set_persist_mode(PersistMode::Application),
+					.set_persist_mode(persist),
 			)
 			.await?;
 		let response = proxy
@@ -736,6 +766,10 @@ async fn open_portal(restore_token: Option<String>, window: bool) -> anyhow::Res
 		};
 		let size = stream.size();
 		let token = response.restore_token().map(|s| s.to_string());
+		// Before anything else can fail: the portal has already replaced the old permission.
+		if let Some(remember) = remember {
+			remember(token.clone().filter(|_| is_monitor(stream.source_type(), rect.is_some())));
+		}
 
 		let pw_fd: OwnedFd = proxy
 			.open_pipe_wire_remote(session, Default::default())
@@ -745,6 +779,55 @@ async fn open_portal(restore_token: Option<String>, window: bool) -> anyhow::Res
 	}
 	.await?;
 	Ok((guard, node_id, pw_fd, token, rect, size))
+}
+
+/// The name of the `.desktop` file the packages install.
+const APP_ID: &str = "Pulsar";
+
+/// The process's one connection for screen casts, registered with the portal as [`APP_ID`]. The
+/// portal keeps permissions per app and otherwise guesses it from how the process was started, so
+/// a share remembered after a start from the menu would be unknown after one from a terminal. One
+/// connection for all: the registration, and the tokens that only live while the app runs, belong
+/// to it. An older portal (no Registry interface) or a missing `.desktop` file leaves the guess.
+async fn portal_connection() -> anyhow::Result<zbus::Connection> {
+	static CONN: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
+	let conn = CONN
+		.get_or_try_init(|| async {
+			let conn = zbus::Connection::session().await?;
+			// Not `ashpd::register_host_app`: it only takes ids with a dot in them.
+			let none = std::collections::HashMap::<&str, zbus::Variant<'_>>::new();
+			let res = conn
+				.call_method(
+					Some("org.freedesktop.portal.Desktop"),
+					"/org/freedesktop/portal/desktop",
+					Some("org.freedesktop.host.portal.Registry"),
+					"Register",
+					&(APP_ID, none),
+				)
+				.await;
+			match res {
+				Ok(_) => tracing::info!("portal: registered as {APP_ID}"),
+				Err(e) => tracing::info!("portal: not registered as {APP_ID}: {e}"),
+			}
+			Ok::<_, zbus::Error>(conn)
+		})
+		.await?;
+	Ok(conn.clone())
+}
+
+/// How long the portal keeps the permission of a cast.
+fn persist_mode(remember: bool) -> PersistMode {
+	if remember {
+		PersistMode::ExplicitlyRevoked
+	} else {
+		PersistMode::Application
+	}
+}
+
+/// Does the cast show one monitor? Only those have a place in the layout: KDE also calls a region
+/// and the whole workspace a monitor, but without one.
+fn is_monitor(source: Option<SourceType>, has_place: bool) -> bool {
+	has_place && source.is_none_or(|s| s == SourceType::MONITOR)
 }
 
 /// A rectangle in the compositor's logical coordinates.
@@ -874,6 +957,17 @@ mod outputs {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn only_a_monitor_share_outlives_the_app_and_only_when_asked() {
+		assert_eq!(persist_mode(false), PersistMode::Application);
+		assert_eq!(persist_mode(true), PersistMode::ExplicitlyRevoked);
+		assert!(is_monitor(Some(SourceType::MONITOR), true));
+		assert!(!is_monitor(Some(SourceType::MONITOR), false));
+		assert!(!is_monitor(Some(SourceType::WINDOW), true));
+		assert!(is_monitor(None, true));
+		assert!(!is_monitor(None, false));
+	}
 
 	#[test]
 	fn region_of_one_monitor_in_a_three_monitor_layout() {

@@ -50,7 +50,7 @@ libc = "0.2"
 # via the XDG ScreenCast desktop portal (x11grab can't see a Wayland desktop).
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13"
-ashpd = { version = "0.13", default-features = false, features = ["tokio", "screencast"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast"] }
 libc = "0.2"
 # In-process GStreamer for the Wayland (portal → PipeWire) host capture: the pipeline
 # runs inside the app so the encoder's bitrate changes live and keyframes can be forced
